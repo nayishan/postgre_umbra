@@ -110,13 +110,9 @@ static int	fsm_set_and_search(Relation rel, FSMAddress addr, uint16 slot,
 							   uint8 newValue, uint8 minValue);
 static BlockNumber fsm_search(Relation rel, uint8 min_cat);
 static uint8 fsm_vacuum_page(Relation rel, FSMAddress addr,
-								BlockNumber start, BlockNumber end,
-								bool *eof_p);
+							 BlockNumber start, BlockNumber end,
+							 bool *eof_p);
 static bool fsm_does_block_exist(Relation rel, BlockNumber blknumber);
-#ifdef USE_UMBRA
-static void fsm_set_avail_with_hint_delta(Buffer buffer, Page page,
-										  int slot, uint8 value);
-#endif
 
 
 /******** Public API ********/
@@ -245,7 +241,7 @@ XLogRecordPageWithFreeSpace(RelFileLocator rlocator, BlockNumber heapBlk,
 	 * need to use regular MarkBufferDirty here to mark the FSM block as
 	 * modified during recovery, otherwise changes to the FSM may be lost.
 	 */
-	if (fsm_set_avail(page, slot, new_cat, NULL))
+	if (fsm_set_avail(page, slot, new_cat))
 		MarkBufferDirty(buf);
 	UnlockReleaseBuffer(buf);
 }
@@ -272,16 +268,6 @@ GetRecordedFreeSpace(Relation rel, BlockNumber heapBlk)
 	ReleaseBuffer(buf);
 
 	return fsm_space_cat_to_avail(cat);
-}
-
-/* Logical FSM length at a heap truncation boundary, independent of disk EOF. */
-BlockNumber
-FreeSpaceMapTruncationLength(BlockNumber nheapblocks)
-{
-	uint16		slot;
-	FSMAddress	addr = fsm_get_location(nheapblocks, &slot);
-
-	return fsm_logical_to_physical(addr) + (slot != 0);
 }
 
 /*
@@ -312,7 +298,6 @@ FreeSpaceMapPrepareTruncateRel(Relation rel, BlockNumber nblocks)
 
 	/* Get the location in the FSM of the first removed heap block */
 	first_removed_address = fsm_get_location(nblocks, &first_removed_slot);
-	new_nfsmblocks = FreeSpaceMapTruncationLength(nblocks);
 
 	/*
 	 * Zero out the tail of the last remaining FSM page. If the slot
@@ -359,9 +344,16 @@ FreeSpaceMapPrepareTruncateRel(Relation rel, BlockNumber nblocks)
 		END_CRIT_SECTION();
 
 		UnlockReleaseBuffer(buf);
+
+		new_nfsmblocks = fsm_logical_to_physical(first_removed_address) + 1;
 	}
-	else if (smgrnblocks(RelationGetSmgr(rel), FSM_FORKNUM) <= new_nfsmblocks)
-		return InvalidBlockNumber;	/* FSM was already smaller */
+	else
+	{
+		new_nfsmblocks = fsm_logical_to_physical(first_removed_address);
+		if (smgrnblocks(RelationGetSmgr(rel), FSM_FORKNUM) <= new_nfsmblocks)
+			return InvalidBlockNumber;	/* nothing to do; the FSM was already
+										 * smaller */
+	}
 
 	return new_nfsmblocks;
 }
@@ -653,61 +645,6 @@ fsm_extend(Relation rel, BlockNumber fsm_nblocks)
 							   RBM_ZERO_ON_ERROR);
 }
 
-#ifdef USE_UMBRA
-/* Register the leaf and every ancestor that fsm_set_avail() can update. */
-static void
-fsm_register_hint_delta_ranges(BufferHintDeltaContext *context, Page page,
-							   int slot)
-{
-	FSMPage		fsmpage = (FSMPage) PageGetContents(page);
-	int			nodeno = NonLeafNodesPerPage + slot;
-
-	for (;;)
-	{
-		BufferRegisterHintDeltaRange(context, &fsmpage->fp_nodes[nodeno],
-									 sizeof(fsmpage->fp_nodes[nodeno]));
-		if (nodeno == 0)
-			break;
-		nodeno = (nodeno - 1) / 2;
-	}
-}
-
-/*
- * Normal FSM node updates change a leaf and its ancestor chain.  A rebuild
- * can rewrite the entire non-leaf tree, so retain the generic FPI path there.
- */
-static void
-fsm_set_avail_with_hint_delta(Buffer buffer, Page page, int slot, uint8 value)
-{
-	BufferHintDeltaContext context;
-	bool		changed;
-	bool		rebuilt;
-
-	if (!BufferBeginHintDelta(buffer, &context))
-		return;
-	fsm_register_hint_delta_ranges(&context, page, slot);
-	changed = fsm_set_avail(page, slot, value, &rebuilt);
-	if (rebuilt)
-	{
-		BufferFinishHintDelta(&context, false, false);
-		MarkBufferDirtyHint(buffer, false);
-	}
-	else
-		BufferFinishHintDelta(&context, changed, false);
-}
-#endif
-
-static void
-fsm_set_avail_and_mark_hint(Buffer buffer, Page page, int slot, uint8 value)
-{
-#ifdef USE_UMBRA
-	fsm_set_avail_with_hint_delta(buffer, page, slot, value);
-#else
-	if (fsm_set_avail(page, slot, value, NULL))
-		MarkBufferDirtyHint(buffer, false);
-#endif
-}
-
 /*
  * Set value in given FSM page and slot.
  *
@@ -728,7 +665,8 @@ fsm_set_and_search(Relation rel, FSMAddress addr, uint16 slot,
 
 	page = BufferGetPage(buf);
 
-	fsm_set_avail_and_mark_hint(buf, page, slot, newValue);
+	if (fsm_set_avail(page, slot, newValue))
+		MarkBufferDirtyHint(buf, false);
 
 	if (minValue != 0)
 	{
@@ -809,7 +747,8 @@ fsm_search(Relation rel, uint8 min_cat)
 				 */
 				page = BufferGetPage(buf);
 				LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
-				fsm_set_avail_and_mark_hint(buf, page, slot, 0);
+				fsm_set_avail(page, slot, 0);
+				MarkBufferDirtyHint(buf, false);
 				UnlockReleaseBuffer(buf);
 				if (restarts++ > 10000) /* same rationale as below */
 					return InvalidBlockNumber;
@@ -964,7 +903,8 @@ fsm_vacuum_page(Relation rel, FSMAddress addr,
 			if (fsm_get_avail(page, slot) != child_avail)
 			{
 				LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
-				fsm_set_avail_and_mark_hint(buf, page, slot, child_avail);
+				fsm_set_avail(page, slot, child_avail);
+				MarkBufferDirtyHint(buf, false);
 				LockBuffer(buf, BUFFER_LOCK_UNLOCK);
 			}
 		}

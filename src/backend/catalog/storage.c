@@ -83,21 +83,14 @@ static HTAB *pendingSyncHash = NULL;
 
 #ifdef USE_UMBRA
 /*
- * Reset selectors at the logical boundaries recorded by truncate WAL.  Redo
- * must do this even when an auxiliary fork is missing or already shorter
- * and has therefore been omitted from smgrtruncate's physical work list.
+ * Reset MAIN selectors at the logical boundary recorded by truncate WAL.
+ * FSM and VM use direct physical blocks and have no selectors to reset.
  */
 static void
 ResetTruncatedSelectors(SMgrRelation reln, BlockNumber nblocks, int flags)
 {
 	if (flags & SMGR_TRUNCATE_HEAP)
 		UmResetSelectorTail(reln, MAIN_FORKNUM, nblocks);
-	if (flags & SMGR_TRUNCATE_FSM)
-		UmResetSelectorTail(reln, FSM_FORKNUM,
-							FreeSpaceMapTruncationLength(nblocks));
-	if (flags & SMGR_TRUNCATE_VM)
-		UmResetSelectorTail(reln, VISIBILITYMAP_FORKNUM,
-							visibilitymap_truncation_length(nblocks));
 }
 #endif
 

@@ -20,8 +20,7 @@ sub read_active_slot
 	my $entries_per_page = $block_size * 4;
 	my $page_index = int($logical_block / $entries_per_page);
 	my $entry_index = $logical_block % $entries_per_page;
-	my $group = int($page_index / 256);
-	my $map_block = $group * 258 + 2 + ($page_index % 256);
+	my $map_block = $page_index;
 	my $offset = $map_block * $block_size + int($entry_index / 4);
 	my $byte;
 
@@ -105,8 +104,8 @@ FROM umbra_slot_shift_wal WHERE id = 1;]);
 # first shift interval so each following UPDATE is the operation under test.
 $node->safe_psql('postgres', 'CHECKPOINT');
 
-is(-s $map_path, 3 * $block_size,
-	'initial insert and checkpoint seed the first selector group');
+is(-s $map_path, $block_size,
+	'initial insert and checkpoint seed the first selector page');
 is(read_active_slot($map_path, $block_size, $target_block), 0,
 	'initial selector is slot 0');
 
@@ -181,10 +180,9 @@ is(-s ($node->data_dir . "/$relpath"), 0,
 $node->stop('immediate');
 
 # Recreate the crash window: the data fork already reached EOF, while the
-# durable selector page still describes the old lifetime.  The first group
-# stores FSM, VM, MAIN in that order.  Entry 3 is past all three cutoffs.
+# durable MAIN selector page still describes the old lifetime.
 open(my $stale, '+<:raw', $map_path) or die "open $map_path: $!";
-for my $fork_page (0 .. 2)
+for my $fork_page (0)
 {
 	seek($stale, $fork_page * $block_size, SEEK_SET) or die "seek: $!";
 	read($stale, my $byte, 1) == 1 or die "read: $!";
@@ -197,7 +195,7 @@ $node->backup_fs_cold('before_truncate_redo');
 $node->start;
 $node->safe_psql('postgres', 'CHECKPOINT');
 open(my $replayed, '<:raw', $map_path) or die "open $map_path: $!";
-for my $fork_page (0 .. 2)
+for my $fork_page (0)
 {
 	seek($replayed, $fork_page * $block_size, SEEK_SET) or die "seek: $!";
 	read($replayed, my $byte, 1) == 1 or die "read: $!";

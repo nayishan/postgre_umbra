@@ -111,17 +111,14 @@ UmbraThreeBucketPhysicalCapacity(BlockNumber logical_eof,
 	return true;
 }
 
-static inline bool
-UmbraIsMappedAuxiliaryFork(ForkNumber forknum)
-{
-	return forknum == FSM_FORKNUM || forknum == VISIBILITYMAP_FORKNUM;
-}
-
-/* INIT uses direct layout so startup can copy it directly to MAIN. */
+/*
+ * Only MAIN uses three buckets; all other forks use direct layout.  This is
+ * incompatible with clusters created when FSM and VM used three buckets.
+ */
 static inline bool
 UmbraForkUsesThreeBuckets(ForkNumber forknum)
 {
-	return forknum == MAIN_FORKNUM || UmbraIsMappedAuxiliaryFork(forknum);
+	return forknum == MAIN_FORKNUM;
 }
 
 static inline bool

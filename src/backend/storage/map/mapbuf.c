@@ -33,9 +33,8 @@ static bool MapPageDiscardFailedLoad(MapPageDesc *desc,
 								 const MapPageTag *tag, uint32 hashcode);
 static void MapPageRememberIO(int slot_id);
 static void MapPageForgetIO(int slot_id);
-static BlockNumber MapSelectorPageBlock(ForkNumber forknum,
-									 uint64 page_index);
-static void MapSelectorLocation(ForkNumber forknum, BlockNumber logical_block,
+static BlockNumber MapSelectorPageBlock(uint64 page_index);
+static void MapSelectorLocation(BlockNumber logical_block,
 								BlockNumber *map_block, int *byte_offset,
 								int *bit_offset);
 static uint8 MapSelectorRead(const char *page, int byte_offset,
@@ -468,16 +467,16 @@ MapPageReleaseBuffer(MapPageBuffer buffer)
 
 uint8
 MapGetActiveSlot(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
-				 ForkNumber forknum, BlockNumber logical_block)
+				 BlockNumber logical_block)
 {
-	return MapGetActiveSlotWithPresence(ctx, rlocator, forknum, logical_block,
+	return MapGetActiveSlotWithPresence(ctx, rlocator, logical_block,
 										NULL);
 }
 
 uint8
 MapGetActiveSlotWithPresence(UmbraFileContext *ctx,
 							 RelFileLocatorBackend rlocator,
-							 ForkNumber forknum, BlockNumber logical_block,
+							 BlockNumber logical_block,
 							 bool *selector_page_present)
 {
 	MapPageBuffer buffer;
@@ -486,7 +485,7 @@ MapGetActiveSlotWithPresence(UmbraFileContext *ctx,
 	int         bit_offset;
 	uint8       active_slot;
 
-	MapSelectorLocation(forknum, logical_block, &map_block, &byte_offset,
+	MapSelectorLocation(logical_block, &map_block, &byte_offset,
 						&bit_offset);
 
 	if (selector_page_present != NULL)
@@ -505,15 +504,15 @@ MapGetActiveSlotWithPresence(UmbraFileContext *ctx,
 	if (active_slot >= 3)
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("invalid Umbra active slot %u for fork %d logical block %u",
-							active_slot, (int) forknum, logical_block)));
+					 errmsg("invalid Umbra active slot %u for logical block %u",
+							active_slot, logical_block)));
 	return active_slot;
 }
 
 void
 MapEnsureActiveSlotPages(UmbraFileContext *ctx,
 						 RelFileLocatorBackend rlocator,
-						 ForkNumber forknum, BlockNumber first_block,
+						 BlockNumber first_block,
 						 BlockNumber nblocks,
 						 bool skipFsync)
 {
@@ -539,7 +538,7 @@ MapEnsureActiveSlotPages(UmbraFileContext *ctx,
 	for (page_index = first_page_index; page_index <= last_page_index;
 		 page_index++)
 	{
-		BlockNumber	map_block = MapSelectorPageBlock(forknum, page_index);
+		BlockNumber	map_block = MapSelectorPageBlock(page_index);
 		MapPageBuffer buffer;
 
 		buffer = MapPageBufferRead(ctx, rlocator, map_block, true, skipFsync,
@@ -550,7 +549,7 @@ MapEnsureActiveSlotPages(UmbraFileContext *ctx,
 
 void
 MapResetActiveSlots(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
-					ForkNumber forknum, BlockNumber first_block,
+					BlockNumber first_block,
 					BlockNumber nblocks, bool skipFsync)
 {
 	uint64		logical_end;
@@ -576,7 +575,7 @@ MapResetActiveSlots(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
 	for (page_index = first_page_index; page_index <= last_page_index;
 		 page_index++)
 	{
-		BlockNumber	map_block = MapSelectorPageBlock(forknum, page_index);
+		BlockNumber	map_block = MapSelectorPageBlock(page_index);
 		MapPageBuffer buffer;
 		uint64		first_entry = 0;
 		uint64		last_entry = UMBRA_MAP_SELECTOR_ENTRIES_PER_PAGE - 1;
@@ -624,7 +623,7 @@ MapResetActiveSlots(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
  */
 void
 MapResetSelectorTail(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
-					 ForkNumber forknum, BlockNumber first)
+					 BlockNumber first)
 {
 	BlockNumber map_eof;
 	uint64		index = first / UMBRA_MAP_SELECTOR_ENTRIES_PER_PAGE;
@@ -637,7 +636,7 @@ MapResetSelectorTail(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
 	for (; index <= MaxBlockNumber / UMBRA_MAP_SELECTOR_ENTRIES_PER_PAGE;
 		 index++, entry = 0)
 	{
-		BlockNumber map_block = MapSelectorPageBlock(forknum, index);
+		BlockNumber map_block = MapSelectorPageBlock(index);
 		MapPageBuffer buffer;
 		uint8	   *page;
 		unsigned	bit = entry * UMBRA_MAP_SELECTOR_BITS;
@@ -663,7 +662,7 @@ MapResetSelectorTail(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
 
 void
 MapPublishSlotShift(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
-					ForkNumber forknum, BlockNumber logical_block,
+					BlockNumber logical_block,
 					uint8 source_slot,
 					uint8 target_slot, XLogRecPtr lsn)
 {
@@ -678,7 +677,7 @@ MapPublishSlotShift(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
 	Assert(target_slot < 3);
 	Assert(target_slot == (source_slot + 1) % 3);
 	Assert(XLogRecPtrIsValid(lsn));
-	MapSelectorLocation(forknum, logical_block, &map_block, &byte_offset,
+	MapSelectorLocation(logical_block, &map_block, &byte_offset,
 						&bit_offset);
 	/* Publication creates the default-zero selector page when necessary. */
 	Assert(CritSectionCount > 0);
@@ -698,7 +697,7 @@ MapPublishSlotShift(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
 
 void
 MapRedoSetActiveSlot(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
-					 ForkNumber forknum, BlockNumber logical_block,
+					 BlockNumber logical_block,
 					 uint8 active_slot)
 {
 	MapPageBuffer buffer;
@@ -709,7 +708,7 @@ MapRedoSetActiveSlot(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
 
 	Assert(ctx != NULL);
 	Assert(active_slot < 3);
-	MapSelectorLocation(forknum, logical_block, &map_block, &byte_offset,
+	MapSelectorLocation(logical_block, &map_block, &byte_offset,
 						&bit_offset);
 	buffer = MapPageBufferRead(ctx, rlocator, map_block, true, false,
 						   LW_EXCLUSIVE);
@@ -730,7 +729,7 @@ MapRedoSetActiveSlot(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
 
 void
 MapRedoSlotShift(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
-				 ForkNumber forknum, BlockNumber logical_block,
+				 BlockNumber logical_block,
 				 uint8 source_slot,
 				 uint8 target_slot)
 {
@@ -738,7 +737,7 @@ MapRedoSlotShift(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
 	Assert(target_slot < 3);
 	Assert(source_slot != target_slot);
 	(void) source_slot;
-	MapRedoSetActiveSlot(ctx, rlocator, forknum, logical_block, target_slot);
+	MapRedoSetActiveSlot(ctx, rlocator, logical_block, target_slot);
 }
 
 void
@@ -1115,7 +1114,7 @@ MapPageForgetIO(int slot_id)
 }
 
 static void
-MapSelectorLocation(ForkNumber forknum, BlockNumber logical_block,
+MapSelectorLocation(BlockNumber logical_block,
 					BlockNumber *map_block,
 					int *byte_offset, int *bit_offset)
 {
@@ -1127,7 +1126,7 @@ MapSelectorLocation(ForkNumber forknum, BlockNumber logical_block,
 	page_index = (uint64) logical_block / UMBRA_MAP_SELECTOR_ENTRIES_PER_PAGE;
 	entry_index = (uint64) logical_block % UMBRA_MAP_SELECTOR_ENTRIES_PER_PAGE;
 	bit_index = entry_index * UMBRA_MAP_SELECTOR_BITS;
-	*map_block = MapSelectorPageBlock(forknum, page_index);
+	*map_block = MapSelectorPageBlock(page_index);
 	if (byte_offset != NULL)
 		*byte_offset = bit_index / BITS_PER_BYTE;
 	if (bit_offset != NULL)
@@ -1135,42 +1134,13 @@ MapSelectorLocation(ForkNumber forknum, BlockNumber logical_block,
 }
 
 static BlockNumber
-MapSelectorPageBlock(ForkNumber forknum, uint64 page_index)
+MapSelectorPageBlock(uint64 page_index)
 {
-	uint64		group;
-	uint64		within_group;
-	uint64		map_block;
-
-	switch (forknum)
-	{
-		case FSM_FORKNUM:
-			group = page_index;
-			within_group = 0;
-			break;
-		case VISIBILITYMAP_FORKNUM:
-			group = page_index;
-			within_group = UMBRA_MAP_SELECTOR_FSM_PAGES_PER_GROUP;
-			break;
-		case MAIN_FORKNUM:
-			group = page_index / UMBRA_MAP_SELECTOR_MAIN_PAGES_PER_GROUP;
-			within_group = UMBRA_MAP_SELECTOR_FSM_PAGES_PER_GROUP +
-				UMBRA_MAP_SELECTOR_VM_PAGES_PER_GROUP +
-				(page_index % UMBRA_MAP_SELECTOR_MAIN_PAGES_PER_GROUP);
-			break;
-		default:
-			elog(ERROR, "unsupported fork number %d in Umbra selector lookup",
-				 (int) forknum);
-			return InvalidBlockNumber;
-	}
-
-	map_block = UMBRA_MAP_SELECTOR_FIRST_BLOCK +
-		group * UMBRA_MAP_SELECTOR_GROUP_PAGES + within_group;
-	if (map_block > (uint64) MaxBlockNumber)
+	if (page_index > (uint64) MaxBlockNumber)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("Umbra active-slot page address overflow for fork %d",
-						(int) forknum)));
-	return (BlockNumber) map_block;
+				 errmsg("Umbra active-slot page address overflow")));
+	return (BlockNumber) page_index;
 }
 
 static uint8

@@ -1,7 +1,6 @@
 # Copyright (c) 2026, PostgreSQL Global Development Group
 
-# Verify MAIN-fork hint delta WAL, crash redo, and the auxiliary-FSM
-# target-only hint path.
+# Verify MAIN-fork hint delta WAL, crash redo, and direct-layout FSM hint FPI.
 
 use strict;
 use warnings FATAL => 'all';
@@ -33,15 +32,9 @@ sub read_active_slot
 	my $offset;
 	my $byte;
 
-	if ($fork eq 'fsm')
+	if ($fork eq 'main')
 	{
-		$map_block = $page_index * 258;
-	}
-	elsif ($fork eq 'main')
-	{
-		my $group = int($page_index / 256);
-
-		$map_block = $group * 258 + 2 + ($page_index % 256);
+		$map_block = $page_index;
 	}
 	else
 	{
@@ -302,8 +295,7 @@ is($node->safe_psql(
 		'postgres', q[SELECT payload FROM umbra_hint_delta_consistency WHERE id = 1;]),
 	'consistency', 'consistency-checked HINT_DELTA retains tuple data');
 
-# Normal FSM maintenance changes one leaf and its ancestor chain.  It records
-# those bytes as a delta and rotates the mapped FSM block exactly once.
+# Normal FSM maintenance records a full-page image under wal_log_hints.
 $node->safe_psql(
 	'postgres', q[
 CREATE TABLE umbra_hint_delta_fsm(id integer, payload text)
@@ -316,11 +308,10 @@ my $fsm_filenode = $node->safe_psql(
 	'postgres', q[SELECT pg_relation_filenode('umbra_hint_delta_fsm'::regclass);]);
 my $fsm_relpath = $node->safe_psql(
 	'postgres', q[SELECT pg_relation_filepath('umbra_hint_delta_fsm'::regclass);]);
-my $fsm_map_path = $node->data_dir . "/${fsm_relpath}_map";
 my $fsm_data_path = $node->data_dir . "/${fsm_relpath}_fsm";
 cmp_ok($node->safe_psql(
 		'postgres', q[SELECT pg_relation_size('umbra_hint_delta_fsm', 'fsm');]),
-	'>', 0, 'FSM fork exists before hint delta coverage');
+	'>', 0, 'FSM fork exists before hint FPI coverage');
 $node->safe_psql(
 	'postgres', q[
 DELETE FROM umbra_hint_delta_fsm;
@@ -338,7 +329,7 @@ VACUUM (DISABLE_PAGE_SKIPPING, TRUNCATE FALSE) umbra_hint_delta_fsm;
 $node->safe_psql('postgres', 'SELECT pg_switch_wal();');
 my $fsm_wal_end = $node->safe_psql(
 	'postgres', 'SELECT pg_current_wal_flush_lsn();');
-my @fsm_wal = dump_wal($node, $fsm_wal_start, $fsm_wal_end, 'FSM hint delta');
+my @fsm_wal = dump_wal($node, $fsm_wal_start, $fsm_wal_end, 'FSM hint FPI');
 my @fsm_hint_fpi = grep {
 	/desc: FPI_FOR_HINT/ &&
 	/rel \d+\/\d+\/$fsm_filenode fork fsm blk \d+\b/
@@ -347,37 +338,18 @@ my @fsm_hint_delta = grep {
 	/rmgr: XLOG2/ && /desc: HINT_DELTA/ &&
 	/rel \d+\/\d+\/$fsm_filenode fork fsm blk \d+\b/
 } @fsm_wal;
-cmp_ok(scalar(@fsm_hint_delta), '>=', 1,
-	'FSM maintenance emits HINT_DELTA records');
-ok(!grep(/\bFPW\b/, @fsm_hint_delta),
-	'FSM HINT_DELTA records do not carry full-page images');
-is(scalar(@fsm_hint_fpi), 0,
-	'normal FSM maintenance emits no FPI_FOR_HINT record');
-my $fsm_hint_record = $fsm_hint_delta[0] // '';
-my ($fsm_block) = $fsm_hint_record =~ /fork fsm blk (\d+)\b/;
-my ($fsm_source_slot, $fsm_target_slot) =
-	$fsm_hint_record =~ /slot shift: source_slot ([0-2]) target_slot ([0-2])\b/;
-ok(defined($fsm_block),
-	'FSM HINT_DELTA identifies its logical block');
-ok(defined($fsm_source_slot) && defined($fsm_target_slot),
-	'FSM HINT_DELTA records a source and target slot');
-SKIP:
-{
-	skip 'FSM HINT_DELTA lacks a selector transition', 2
-	  unless defined($fsm_block) && defined($fsm_source_slot) &&
-	  defined($fsm_target_slot);
-	# Selector cache replacement may persist the target before a checkpoint.
-	# Redo reselects the WAL source before rebuilding and publishing the target.
-	$node->stop('immediate');
-	unlink $fsm_data_path
-	  or BAIL_OUT("could not remove \"$fsm_data_path\": $!");
-	ok(!-e $fsm_data_path,
-		'missing FSM fork is injected before HINT_DELTA crash redo');
-	$node->start;
-	is(read_active_slot($fsm_map_path, $block_size, 'fsm', $fsm_block),
-		$fsm_target_slot,
-		'crash redo rebuilds the missing FSM source and publishes its target');
-}
+is(scalar(@fsm_hint_delta), 0, 'FSM does not emit HINT_DELTA records');
+cmp_ok(scalar(@fsm_hint_fpi), '>=', 1,
+	'FSM maintenance emits FPI_FOR_HINT records');
+ok(scalar(grep(/\bFPW\b/, @fsm_hint_fpi)) > 0,
+	'FSM hint WAL contains a full-page image');
+ok(!grep(/slot shift:/, @fsm_hint_fpi), 'FSM hint WAL has no slot shift');
+$node->stop('immediate');
+unlink $fsm_data_path
+  or BAIL_OUT("could not remove \"$fsm_data_path\": $!");
+ok(!-e $fsm_data_path, 'missing FSM fork is injected before crash redo');
+$node->start;
+ok(-e $fsm_data_path, 'crash redo restores the FSM fork from hint FPI');
 
 # A clean MAIN hint still uses the generic hint record when it does not need
 # an FPI.  HINT_DELTA is the slot-shift payload, not a replacement for every

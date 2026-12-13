@@ -1,6 +1,6 @@
 # Copyright (c) 2026, PostgreSQL Global Development Group
 
-# Verify three-bucket FSM/VM length, missing-fork redo, and truncate redo.
+# Verify direct-layout FSM/VM, full-page-write redo, and truncate redo.
 
 use strict;
 use warnings FATAL => 'all';
@@ -25,12 +25,10 @@ sub check_fork_layout
 	my ($fork, $path, $block_size, $label) = @_;
 	my $physical_eof = physical_blocks($path, $block_size);
 
-	is($physical_eof % 3, 0,
-		"$label: $fork has a complete three-bucket physical tail");
-	return $physical_eof / 3;
+	return $physical_eof;
 }
 
-sub assert_aux_shift_wal
+sub assert_aux_fpi_wal
 {
 	my ($node, $filenode, $fork, $start_lsn, $end_lsn) = @_;
 	my ($dump, $stderr) = run_command(
@@ -43,15 +41,15 @@ sub assert_aux_shift_wal
 
 	$stderr =~ s/^pg_waldump: first record is after [0-9A-F]+\/[0-9A-F]+, at [0-9A-F]+\/[0-9A-F]+, skipping over \d+ bytes?\n?//;
 	is($stderr, '', "$fork WAL decodes");
-	my @shifts = grep {
-		/rel \d+\/\d+\/$filenode fork $fork blk \d+.*slot shift:/
+	my @blocks = grep {
+		/rel \d+\/\d+\/$filenode fork $fork blk \d+/
 	} split(/\n/, $dump);
-	cmp_ok(scalar(@shifts), '>', 0, "$fork WAL has a target-only slot shift");
-	unlike($shifts[0] // '', qr/\bFPW\b/,
-		"$fork target-only shift omits the full-page image");
+	cmp_ok(scalar(@blocks), '>', 0, "$fork WAL references the fork");
+	ok(!grep(/slot shift:/, @blocks), "$fork WAL has no slot shift");
+	ok(scalar(grep(/\bFPW\b/, @blocks)) > 0, "$fork WAL includes an FPI");
 }
 
-sub assert_vm_zero_source_wal
+sub assert_vm_fpi_wal
 {
 	my ($node, $filenode, $start_lsn, $end_lsn) = @_;
 	my ($dump, $stderr) = run_command(
@@ -64,16 +62,13 @@ sub assert_vm_zero_source_wal
 
 	$stderr =~ s/^pg_waldump: first record is after [0-9A-F]+\/[0-9A-F]+, at [0-9A-F]+\/[0-9A-F]+, skipping over \d+ bytes?\n?//;
 	is($stderr, '', 'ordinary VM WAL decodes');
-	my @records = split(/(?=^rmgr: )/m, $dump);
-	my @vm_records = grep {
-		/rmgr: Heap2/ &&
-		/rel \d+\/\d+\/$filenode fork vm blk \d+/ &&
-		/slot shift: source_slot 0 target_slot [1-2]\b/
-	} @records;
-	cmp_ok(scalar(@vm_records), '>', 0,
-		'ordinary VM WAL starts from source slot zero');
-	unlike($vm_records[0] // '', qr/\bFPW\b/,
-		'ordinary VM WAL uses target-only redo');
+	my @vm_blocks = grep {
+		/rel \d+\/\d+\/$filenode fork vm blk \d+/
+	} split(/\n/, $dump);
+	cmp_ok(scalar(@vm_blocks), '>', 0, 'ordinary VM WAL references VM');
+	ok(!grep(/slot shift:/, @vm_blocks), 'ordinary VM WAL has no slot shift');
+	ok(scalar(grep(/\bFPW\b/, @vm_blocks)) > 0,
+		'ordinary VM WAL contains an FPI');
 }
 
 sub overwrite_binary_file
@@ -86,7 +81,7 @@ sub overwrite_binary_file
 	close($fh) or BAIL_OUT("could not close \"$path\": $!");
 }
 
-my $node = PostgreSQL::Test::Cluster->new('fsm_vm_three_buckets');
+my $node = PostgreSQL::Test::Cluster->new('fsm_vm_direct');
 $node->init(no_data_checksums => 1);
 $node->append_conf(
 	'postgresql.conf', q[
@@ -121,10 +116,17 @@ my $initial_vm = check_fork_layout('vm', $vm_path, $block_size,
 	'initial VM');
 cmp_ok($initial_fsm, '>', 0, 'FSM fork was created');
 cmp_ok($initial_vm, '>', 0, 'VM fork was created');
+is($initial_fsm * $block_size,
+	0 + $node->safe_psql('postgres',
+		q{SELECT pg_relation_size('umbra_aux_map', 'fsm')}),
+	'FSM physical size equals its logical size');
+is($initial_vm * $block_size,
+	0 + $node->safe_psql('postgres',
+		q{SELECT pg_relation_size('umbra_aux_map', 'vm')}),
+	'VM physical size equals its logical size');
 
 # The first VM page for a relation can be born in ordinary Heap2 redo.  Its
-# source is the all-zero slot-zero page, so recovery must recreate that source
-# when the physical VM fork is missing.
+# first VM image must allow recovery to recreate a missing physical VM fork.
 $node->safe_psql(
 	'postgres', q{
 CREATE TABLE umbra_aux_zero_vm (id integer, payload text)
@@ -146,7 +148,7 @@ $node->safe_psql(
 $node->safe_psql('postgres', 'SELECT pg_switch_wal();');
 my $zero_vm_wal_end = $node->safe_psql(
 	'postgres', 'SELECT pg_current_wal_flush_lsn();');
-assert_vm_zero_source_wal($node, $zero_vm_filenode,
+assert_vm_fpi_wal($node, $zero_vm_filenode,
 	$zero_vm_wal_start, $zero_vm_wal_end);
 ok(-e $zero_vm_path, 'ordinary VM redo created the VM fork');
 
@@ -162,8 +164,7 @@ my $recovered_zero_vm = check_fork_layout('vm', $zero_vm_path,
 cmp_ok($recovered_zero_vm, '>', 0,
 	'ordinary VM redo rebuilds the missing physical fork');
 
-# Page WAL after this checkpoint shifts existing auxiliary pages without an
-# image.  Target-only recovery relies on those source slots remaining present.
+# Page WAL after this checkpoint retains full-page images for auxiliary pages.
 my $aux_wal_start = $node->safe_psql(
 	'postgres', 'SELECT pg_current_wal_insert_lsn();');
 $node->safe_psql(
@@ -175,17 +176,17 @@ VACUUM (FREEZE, ANALYZE) umbra_aux_map;
 my $aux_wal_end = $node->safe_psql(
 	'postgres', 'SELECT pg_current_wal_insert_lsn();');
 # FSM updates use XLOG_FPI_FOR_HINT and therefore retain their forced image.
-assert_aux_shift_wal($node, $filenode, 'vm', $aux_wal_start, $aux_wal_end);
+assert_aux_fpi_wal($node, $filenode, 'vm', $aux_wal_start, $aux_wal_end);
 $node->stop('immediate');
 $node->start;
 is($node->safe_psql('postgres', 'SELECT count(*) FROM umbra_aux_map'), '5500',
-	'auxiliary target-only redo restores the heap');
+	'auxiliary FPI redo restores the heap');
 my $recovered_fsm = check_fork_layout('fsm', $fsm_path, $block_size,
-	'target-only redo FSM');
+	'FPI redo FSM');
 my $recovered_vm = check_fork_layout('vm', $vm_path, $block_size,
-	'target-only redo VM');
-cmp_ok($recovered_fsm, '>', 0, 'target-only redo preserves FSM extent');
-cmp_ok($recovered_vm, '>', 0, 'target-only redo preserves VM extent');
+	'FPI redo VM');
+cmp_ok($recovered_fsm, '>', 0, 'FPI redo preserves FSM extent');
+cmp_ok($recovered_vm, '>', 0, 'FPI redo preserves VM extent');
 
 $node->safe_psql('postgres',
 	q{VACUUM (FREEZE, ANALYZE) umbra_aux_map; CHECKPOINT;});

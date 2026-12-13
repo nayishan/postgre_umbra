@@ -199,7 +199,7 @@ UmPublishSlotShift(UmbraSlotShift *shift, XLogRecPtr lsn)
 	state = shift->reln->smgr_private;
 	Assert(state != NULL && state->filectx != NULL);
 	MapPublishSlotShift(state->filectx, shift->reln->smgr_rlocator,
-						shift->forknum, shift->logical_block,
+						shift->logical_block,
 						shift->source_slot,
 						shift->target_slot, lsn);
 	shift->selected = false;
@@ -316,7 +316,7 @@ UmRedoSetActiveSlot(SMgrRelation reln, ForkNumber forknum,
 	if (!umfile_exists(ctx, UMBRA_METADATA_FORKNUM))
 		umfile_create(ctx, UMBRA_METADATA_FORKNUM, true);
 
-	MapRedoSetActiveSlot(ctx, reln->smgr_rlocator, forknum,
+	MapRedoSetActiveSlot(ctx, reln->smgr_rlocator,
 						 logical_block, active_slot);
 	return true;
 }
@@ -340,7 +340,7 @@ UmRedoSlotShift(SMgrRelation reln, ForkNumber forknum,
 	if (!umfile_exists(ctx, UMBRA_METADATA_FORKNUM))
 		umfile_create(ctx, UMBRA_METADATA_FORKNUM, true);
 
-	MapRedoSlotShift(ctx, reln->smgr_rlocator, forknum,
+	MapRedoSlotShift(ctx, reln->smgr_rlocator,
 					 logical_block, source_slot, target_slot);
 	return true;
 }
@@ -512,19 +512,11 @@ umstartreadv(PgAioHandle *ioh, SMgrRelation reln, ForkNumber forknum,
 	if (um_uses_three_buckets(reln, forknum))
 	{
 		Assert(nblocks == 1);
-		if (um_uses_selector_slots(reln, forknum))
-		{
-			if (!UmGetActiveSlot(reln, forknum, blocknum, &active_slot,
-								&selector_page_present))
-				elog(ERROR, "could not resolve Umbra active slot");
-			if (!UmbraActiveSlotPhysicalBlock(blocknum, active_slot,
-										&physical_block))
-				ereport(ERROR,
-						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						 errmsg("Umbra three-bucket block mapping overflow for fork %d",
-								(int) forknum)));
-		}
-		else if (!UmbraSlotZeroPhysicalBlock(blocknum, &physical_block))
+		if (!UmGetActiveSlot(reln, forknum, blocknum, &active_slot,
+							 &selector_page_present))
+			elog(ERROR, "could not resolve Umbra active slot");
+		if (!UmbraActiveSlotPhysicalBlock(blocknum, active_slot,
+									 &physical_block))
 			ereport(ERROR,
 					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 					 errmsg("Umbra three-bucket block mapping overflow for fork %d",
@@ -604,7 +596,7 @@ UmResetSelectorTail(SMgrRelation reln, ForkNumber forknum, BlockNumber first)
 {
 	if (um_uses_selector_slots(reln, forknum))
 		MapResetSelectorTail(um_get_filectx(reln), reln->smgr_rlocator,
-							 forknum, first);
+							 first);
 }
 
 void
@@ -694,8 +686,7 @@ um_uses_three_buckets(SMgrRelation reln, ForkNumber forknum)
 static bool
 um_uses_selector_slots(SMgrRelation reln, ForkNumber forknum)
 {
-	return um_uses_three_buckets(reln, forknum) &&
-		UmbraForkUsesActiveSlots(forknum);
+	return um_uses_three_buckets(reln, forknum);
 }
 
 static BlockNumber
@@ -737,7 +728,7 @@ UmGetActiveSlot(SMgrRelation reln, ForkNumber forknum,
 		return false;
 
 	*active_slot = MapGetActiveSlotWithPresence(um_get_filectx(reln),
-												reln->smgr_rlocator, forknum,
+													reln->smgr_rlocator,
 												logical_block,
 												selector_page_present);
 	return true;
@@ -782,7 +773,7 @@ um_reset_selector_range(SMgrRelation reln, ForkNumber forknum,
 	if (nblocks == 0 || !um_uses_selector_slots(reln, forknum))
 		return;
 	Assert(CritSectionCount == 0);
-	MapResetActiveSlots(um_get_filectx(reln), reln->smgr_rlocator, forknum,
+	MapResetActiveSlots(um_get_filectx(reln), reln->smgr_rlocator,
 					  first_block, nblocks, skipFsync);
 }
 
@@ -795,7 +786,7 @@ um_ensure_selector_pages(SMgrRelation reln, ForkNumber forknum,
 		CritSectionCount != 0)
 		return;
 	MapEnsureActiveSlotPages(um_get_filectx(reln), reln->smgr_rlocator,
-							 forknum, first_block, nblocks, skipFsync);
+							 first_block, nblocks, skipFsync);
 }
 
 static UmbraFileContext *

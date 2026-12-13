@@ -103,9 +103,7 @@ ValidateHintDeltaRecord(XLogReaderState *state, DecodedXLogRecord *decoded)
 		goto invalid;
 	block = &decoded->blocks[0];
 	if (!block->in_use ||
-		(block->forknum != MAIN_FORKNUM &&
-		 block->forknum != FSM_FORKNUM &&
-		 block->forknum != VISIBILITYMAP_FORKNUM) ||
+		block->forknum != MAIN_FORKNUM ||
 		(block->flags & BKPBLOCK_WILL_INIT) != 0 ||
 		!block->has_slot_shift ||
 		block->target_slot >= 3 ||
@@ -2017,9 +2015,7 @@ DecodeXLogRecord(XLogReaderState *state,
 			COPY_HEADER_FIELD(&blk->blkno, sizeof(BlockNumber));
 #ifdef USE_UMBRA
 			if (blk->has_slot_shift &&
-				((blk->forknum != MAIN_FORKNUM &&
-				  blk->forknum != FSM_FORKNUM &&
-				  blk->forknum != VISIBILITYMAP_FORKNUM) ||
+				(blk->forknum != MAIN_FORKNUM ||
 				 blk->target_slot >= 3 ||
 				 (blk->flags & BKPBLOCK_WILL_INIT) != 0 ||
 				 (blk->has_image && !blk->apply_image &&

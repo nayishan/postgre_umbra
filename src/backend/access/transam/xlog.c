@@ -9321,7 +9321,6 @@ xlog2_redo(XLogReaderState *record)
 	{
 		DecodedBkpBlock *block;
 		XLogRedoAction action;
-		ReadBufferMode mode;
 		Buffer		buffer;
 		char	   *data;
 		char	   *ptr;
@@ -9377,9 +9376,7 @@ xlog2_redo(XLogReaderState *record)
 		if (fragment_count == 0)
 			elog(PANIC, "empty Umbra hint delta WAL record");
 
-		/* Auxiliary hint pages can be initialized from their all-zero state. */
-		mode = block->forknum == MAIN_FORKNUM ? RBM_NORMAL : RBM_ZERO_ON_ERROR;
-		action = XLogReadBufferForRedoExtended(record, 0, mode,
+		action = XLogReadBufferForRedoExtended(record, 0, RBM_NORMAL,
 									   false, &buffer);
 		if (action == BLK_NOTFOUND)
 			return;
@@ -9387,11 +9384,6 @@ xlog2_redo(XLogReaderState *record)
 		{
 			Page		page = BufferGetPage(buffer);
 
-			if (PageIsNew(page))
-			{
-				Assert(block->forknum != MAIN_FORKNUM);
-				PageInit(page, BLCKSZ, 0);
-			}
 			ptr = data;
 			remaining = data_len;
 			while (remaining > 0)
