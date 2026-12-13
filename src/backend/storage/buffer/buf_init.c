@@ -28,6 +28,7 @@ WritebackContext BackendWritebackContext;
 CkptSortItem *CkptBufferIds;
 #ifdef USE_UMBRA
 pg_atomic_uint64 *CkptBufferCaptureEpoch;
+UmbraBufferWritebackState *UmbraBufferWritebackStates;
 #endif
 
 static void BufferManagerShmemRequest(void *arg);
@@ -113,6 +114,10 @@ BufferManagerShmemRequest(void *arg)
 		);
 
 #ifdef USE_UMBRA
+	ShmemRequestStruct(.name = "Umbra Buffer Writeback States",
+					   .size = NBuffers * sizeof(UmbraBufferWritebackState),
+					   .ptr = (void **) &UmbraBufferWritebackStates,
+		);
 	ShmemRequestStruct(.name = "Checkpoint Buffer Capture Epoch",
 					   .size = sizeof(pg_atomic_uint64),
 					   .ptr = (void **) &CkptBufferCaptureEpoch,
@@ -148,7 +153,10 @@ BufferManagerShmemInit(void *arg)
 		buf->buf_id = i;
 
 #ifdef USE_UMBRA
-		buf->umbra_state = UMBRA_BUFFER_STATE_INITIAL;
+		UmbraBufferWritebackStates[i].mapping_epoch = UMBRA_BUFFER_STATE_INITIAL;
+		UmbraBufferWritebackStates[i].writeback_lsn = InvalidXLogRecPtr;
+		UmbraBufferWritebackStates[i].active_materialized = false;
+		UmbraBufferWritebackStates[i].source_pending = false;
 #endif
 		pgaio_wref_clear(&buf->io_wref);
 

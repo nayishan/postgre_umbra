@@ -357,13 +357,6 @@ typedef struct BufferDesc
 	 */
 	proclist_head lock_waiters;
 
-#ifdef USE_UMBRA
-	/*
-	 * Active slot, selector-page presence, and checkpoint shift epoch.
-	 * Protected by the buffer header spinlock.
-	 */
-	uint64		umbra_state;
-#endif
 } BufferDesc;
 
 /*
@@ -395,6 +388,15 @@ typedef struct BufferDesc
 #define UMBRA_BUFFER_STATE_EPOCH_SHIFT		3
 #define UMBRA_BUFFER_STATE_EPOCH_MASK			(~UINT64CONST(0x7))
 #define UMBRA_BUFFER_STATE_INITIAL				UMBRA_BUFFER_STATE_SLOT_MASK
+
+/* Protected by the corresponding buffer header lock. */
+typedef struct UmbraBufferWritebackState
+{
+	uint64		mapping_epoch;
+	XLogRecPtr	writeback_lsn;
+	bool		active_materialized;
+	bool		source_pending;
+} UmbraBufferWritebackState;
 #endif
 
 typedef union BufferDescPadded
@@ -404,7 +406,7 @@ typedef union BufferDescPadded
 } BufferDescPadded;
 
 #if defined(USE_UMBRA) && SIZEOF_VOID_P == 8
-StaticAssertDecl(sizeof(BufferDesc) == BUFFERDESC_PAD_TO_SIZE,
+StaticAssertDecl(sizeof(BufferDesc) <= BUFFERDESC_PAD_TO_SIZE,
 				 "Umbra buffer state must not enlarge BufferDescPadded");
 #endif
 
@@ -456,6 +458,7 @@ extern PGDLLIMPORT ConditionVariableMinimallyPadded *BufferIOCVArray;
 extern PGDLLIMPORT WritebackContext BackendWritebackContext;
 #ifdef USE_UMBRA
 extern PGDLLIMPORT pg_atomic_uint64 *CkptBufferCaptureEpoch;
+extern PGDLLIMPORT UmbraBufferWritebackState *UmbraBufferWritebackStates;
 #endif
 
 /* in localbuf.c */

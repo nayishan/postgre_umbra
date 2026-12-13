@@ -680,7 +680,8 @@ static void TerminateBufferIOWithActiveSlot(BufferDesc *buf,
 										 bool forget_owner,
 											 bool release_aio,
 											 uint8 active_slot,
-											 bool selector_page_present);
+											 bool selector_page_present,
+											 bool materialized, XLogRecPtr writeback_lsn);
 #ifdef USE_UMBRA
 static void InvalidateUmbraBufferActiveSlot(BufferDesc *buf);
 #endif
@@ -723,38 +724,48 @@ static void TerminateCheckpointBufferIO(BufferDesc *buf);
 static inline uint8
 BufferDescGetUmbraActiveSlot(const BufferDesc *buf)
 {
-	return (uint8) (buf->umbra_state & UMBRA_BUFFER_STATE_SLOT_MASK);
+	uint64		state = UmbraBufferWritebackStates[buf->buf_id].mapping_epoch;
+
+	return (uint8) (state & UMBRA_BUFFER_STATE_SLOT_MASK);
 }
 
 static inline bool
 BufferDescSelectorPagePresent(const BufferDesc *buf)
 {
-	return (buf->umbra_state & UMBRA_BUFFER_STATE_SELECTOR_PRESENT) != 0;
+	uint64		state = UmbraBufferWritebackStates[buf->buf_id].mapping_epoch;
+
+	return (state & UMBRA_BUFFER_STATE_SELECTOR_PRESENT) != 0;
 }
 
 static inline uint64
 BufferDescGetCheckpointShiftEpoch(const BufferDesc *buf)
 {
-	return buf->umbra_state >> UMBRA_BUFFER_STATE_EPOCH_SHIFT;
+	uint64		state = UmbraBufferWritebackStates[buf->buf_id].mapping_epoch;
+
+	return state >> UMBRA_BUFFER_STATE_EPOCH_SHIFT;
 }
 
 static inline void
 BufferDescSetUmbraActiveSlot(BufferDesc *buf, uint8 active_slot,
 							 bool selector_page_present)
 {
+	uint64	   *state = &UmbraBufferWritebackStates[buf->buf_id].mapping_epoch;
+
 	Assert(active_slot <= UMBRA_BUFFER_STATE_SLOT_MASK);
-	buf->umbra_state &= UMBRA_BUFFER_STATE_EPOCH_MASK;
-	buf->umbra_state |= active_slot;
+	*state &= UMBRA_BUFFER_STATE_EPOCH_MASK;
+	*state |= active_slot;
 	if (selector_page_present)
-		buf->umbra_state |= UMBRA_BUFFER_STATE_SELECTOR_PRESENT;
+		*state |= UMBRA_BUFFER_STATE_SELECTOR_PRESENT;
 }
 
 static inline void
 BufferDescSetCheckpointShiftEpoch(BufferDesc *buf, uint64 epoch)
 {
+	uint64	   *state = &UmbraBufferWritebackStates[buf->buf_id].mapping_epoch;
+
 	Assert(epoch <= CKPT_BUFFER_EPOCH_MASK);
-	buf->umbra_state &= ~UMBRA_BUFFER_STATE_EPOCH_MASK;
-	buf->umbra_state |= epoch << UMBRA_BUFFER_STATE_EPOCH_SHIFT;
+	*state &= ~UMBRA_BUFFER_STATE_EPOCH_MASK;
+	*state |= epoch << UMBRA_BUFFER_STATE_EPOCH_SHIFT;
 }
 #endif
 static void FindAndDropRelationBuffers(RelFileLocator rlocator,
@@ -1312,7 +1323,7 @@ ZeroAndLockBuffer(Buffer buffer, ReadBufferMode mode, bool already_valid,
 		else
 			TerminateBufferIOWithActiveSlot(bufHdr, false, BM_VALID, true,
 											false, active_slot,
-											selector_page_present);
+											selector_page_present, false, InvalidXLogRecPtr);
 	}
 	else if (!isLocalBuf)
 	{
@@ -3217,7 +3228,7 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 			LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
 
 		TerminateBufferIOWithActiveSlot(buf_hdr, false, BM_VALID, true, false,
-											active_slot, selector_page_present);
+											active_slot, selector_page_present, true, InvalidXLogRecPtr);
 	}
 
 	for (uint32 i = 0; i < extend_by; i++)
@@ -3771,6 +3782,7 @@ BufferSyncPrepare(int flags)
 	{
 		BufferDesc *bufHdr = GetBufferDescriptor(buf_id);
 		uint64		set_bits = 0;
+		bool		select_buffer;
 
 		/*
 		 * Header spinlock is enough to examine BM_DIRTY, see comment in
@@ -3778,7 +3790,18 @@ BufferSyncPrepare(int flags)
 		 */
 		buf_state = LockBufHdr(bufHdr);
 
-		if ((buf_state & mask) == mask)
+		select_buffer = (buf_state & mask) == mask;
+#ifdef USE_UMBRA
+		/* A full flush must write the active slot even without a source debt. */
+		if (select_buffer &&
+			!(flags & (CHECKPOINT_IS_SHUTDOWN | CHECKPOINT_END_OF_RECOVERY |
+					   CHECKPOINT_FLUSH_UNLOGGED)) &&
+			BufferDescGetCheckpointShiftEpoch(bufHdr) ==
+			CheckpointBufferActiveEpoch() &&
+			!UmbraBufferWritebackStates[buf_id].source_pending)
+			select_buffer = false;
+#endif
+		if (select_buffer)
 		{
 			CkptSortItem *item;
 
@@ -4105,9 +4128,14 @@ BufferPublishUmbraSlotShift(Buffer buffer, XLogRecPtr shift_end_lsn,
 							uint8 target_slot, bool capture_checkpoint_shift)
 {
 	BufferDesc *buf;
+	UmbraBufferWritebackState *writeback;
 	uint64		epoch = 0;
+	uint64		buf_state;
+	uint64		set_bits = 0;
+	uint64		clear_bits = 0;
 	uint8		active_slot;
 	bool		capture_epoch = false;
+	XLogRecPtr	page_lsn;
 
 	if (!BufferIsValid(buffer) || BufferIsLocal(buffer) ||
 		!XLogRecPtrIsValid(shift_end_lsn) ||
@@ -4124,7 +4152,9 @@ BufferPublishUmbraSlotShift(Buffer buffer, XLogRecPtr shift_end_lsn,
 	}
 
 	buf = GetBufferDescriptor(buffer - 1);
-	(void) LockBufHdr(buf);
+	page_lsn = PageGetLSN(BufferGetPage(buffer));
+	buf_state = LockBufHdr(buf);
+	writeback = &UmbraBufferWritebackStates[buf->buf_id];
 	active_slot = BufferDescGetUmbraActiveSlot(buf);
 	Assert(!UmbraActiveSlotIsValid(active_slot) ||
 		   active_slot == source_slot || active_slot == target_slot);
@@ -4134,8 +4164,17 @@ BufferPublishUmbraSlotShift(Buffer buffer, XLogRecPtr shift_end_lsn,
 		/* A buffer can shift at most once in one checkpoint epoch. */
 		Assert(BufferDescGetCheckpointShiftEpoch(buf) != epoch);
 		BufferDescSetCheckpointShiftEpoch(buf, epoch);
+		/* The page LSN still describes the state before this WAL record. */
+		writeback->source_pending = !writeback->active_materialized ||
+			page_lsn > writeback->writeback_lsn;
+		if (writeback->source_pending)
+			set_bits |= BM_CHECKPOINT_NEEDED;
+		else
+			clear_bits |= BM_CHECKPOINT_NEEDED;
 	}
-	UnlockBufHdr(buf);
+	writeback->active_materialized = false;
+	writeback->writeback_lsn = InvalidXLogRecPtr;
+	UnlockBufHdrExt(buf, buf_state, set_bits, clear_bits, 0);
 }
 
 static void
@@ -4871,14 +4910,14 @@ FlushBuffer(BufferDesc *buf, SMgrRelation reln, IOObject io_object,
 
 #ifdef USE_UMBRA
 	{
-		uint64		buf_state;
 		uint64		epoch;
 
-		buf_state = LockBufHdr(buf);
+		(void) LockBufHdr(buf);
 		epoch = CheckpointBufferActiveEpoch();
 		active_slot = BufferDescGetUmbraActiveSlot(buf);
-		if (epoch != 0 && (buf_state & BM_CHECKPOINT_NEEDED) != 0 &&
+		if (epoch != 0 &&
 			BufferDescGetCheckpointShiftEpoch(buf) == epoch &&
+			UmbraBufferWritebackStates[buf->buf_id].source_pending &&
 			UmbraActiveSlotIsValid(active_slot))
 			checkpoint_source_slot = UmbraPreviousActiveSlot(active_slot);
 		UnlockBufHdr(buf);
@@ -4950,8 +4989,15 @@ FlushBuffer(BufferDesc *buf, SMgrRelation reln, IOObject io_object,
 											  checkpoint_source_slot,
 											  bufBlock,
 											  &checkpoint_source_block);
+	if (checkpoint_directed_requested && !checkpoint_directed)
+		elog(ERROR, "could not write required Umbra checkpoint source slot");
 	if (checkpoint_directed)
 	{
+		uint64		buf_state = LockBufHdr(buf);
+
+		/* Do not retry a completed source write if the active write fails. */
+		UmbraBufferWritebackStates[buf->buf_id].source_pending = false;
+		UnlockBufHdrExt(buf, buf_state, 0, BM_CHECKPOINT_NEEDED, 0);
 		BufferWritebackTargetsAdd(writeback_targets, checkpoint_source_block,
 								  PENDING_WB_CHECKPOINT_SOURCE);
 		if (!checkpoint_flush)
@@ -4998,6 +5044,17 @@ FlushBuffer(BufferDesc *buf, SMgrRelation reln, IOObject io_object,
 						  &active_physical_block);
 	BufferWritebackTargetsAdd(writeback_targets, active_physical_block,
 								  PENDING_WB_REGULAR);
+#endif
+
+#ifdef USE_UMBRA
+	if (!(checkpoint_directed && checkpoint_flush) &&
+		UmbraActiveSlotIsValid(active_slot))
+	{
+		(void) LockBufHdr(buf);
+		UmbraBufferWritebackStates[buf->buf_id].writeback_lsn = recptr;
+		UmbraBufferWritebackStates[buf->buf_id].active_materialized = true;
+		UnlockBufHdr(buf);
+	}
 #endif
 
 	/*
@@ -8186,7 +8243,8 @@ static void
 TerminateBufferIOWithActiveSlot(BufferDesc *buf, bool clear_dirty,
 									uint64 set_flag_bits, bool forget_owner,
 									bool release_aio, uint8 active_slot,
-									bool selector_page_present)
+									bool selector_page_present,
+									bool materialized, XLogRecPtr writeback_lsn)
 {
 	uint64		buf_state;
 	uint64		unset_flag_bits = 0;
@@ -8201,10 +8259,14 @@ TerminateBufferIOWithActiveSlot(BufferDesc *buf, bool clear_dirty,
 		Assert(set_flag_bits & BM_VALID);
 		Assert(selector_page_present || active_slot == 0);
 		BufferDescSetUmbraActiveSlot(buf, active_slot, selector_page_present);
+		UmbraBufferWritebackStates[buf->buf_id].active_materialized = materialized;
+		UmbraBufferWritebackStates[buf->buf_id].writeback_lsn = writeback_lsn;
 	}
 #else
 	Assert(active_slot == UINT8_MAX);
 	Assert(!selector_page_present);
+	(void) materialized;
+	(void) writeback_lsn;
 #endif
 	unset_flag_bits |= BM_IO_IN_PROGRESS;
 
@@ -8254,7 +8316,8 @@ TerminateBufferIO(BufferDesc *buf, bool clear_dirty, uint64 set_flag_bits,
 				  bool forget_owner, bool release_aio)
 {
 	TerminateBufferIOWithActiveSlot(buf, clear_dirty, set_flag_bits,
-										forget_owner, release_aio, UINT8_MAX, false);
+										forget_owner, release_aio, UINT8_MAX, false,
+										false, InvalidXLogRecPtr);
 }
 
 #ifdef USE_UMBRA
@@ -8302,6 +8365,11 @@ BufferRememberUmbraActiveSlot(Buffer buffer, uint8 active_slot,
 	buf = GetBufferDescriptor(buffer - 1);
 	buf_state = LockBufHdr(buf);
 	Assert(buf_state & BM_VALID);
+	if (BufferDescGetUmbraActiveSlot(buf) != active_slot)
+	{
+		UmbraBufferWritebackStates[buf->buf_id].active_materialized = false;
+		UmbraBufferWritebackStates[buf->buf_id].writeback_lsn = InvalidXLogRecPtr;
+	}
 	BufferDescSetUmbraActiveSlot(buf, active_slot, selector_page_present);
 	UnlockBufHdr(buf);
 }
@@ -8311,6 +8379,9 @@ InvalidateUmbraBufferActiveSlot(BufferDesc *buf)
 {
 	Assert(pg_atomic_read_u64(&buf->state) & BM_LOCKED);
 	BufferDescSetUmbraActiveSlot(buf, UMBRA_BUFFER_STATE_SLOT_MASK, false);
+	UmbraBufferWritebackStates[buf->buf_id].writeback_lsn = InvalidXLogRecPtr;
+	UmbraBufferWritebackStates[buf->buf_id].active_materialized = false;
+	UmbraBufferWritebackStates[buf->buf_id].source_pending = false;
 }
 
 /* A source-slot write satisfies this checkpoint, not the current selector. */
@@ -8322,7 +8393,6 @@ TerminateCheckpointBufferIO(BufferDesc *buf)
 	buf_state = LockBufHdr(buf);
 	Assert(buf_state & BM_IO_IN_PROGRESS);
 	Assert(buf_state & BM_DIRTY);
-	ClearCheckpointBufferShiftEpoch(buf);
 	buf_state = UnlockBufHdrExt(buf, buf_state, 0,
 								BM_IO_IN_PROGRESS | BM_IO_ERROR |
 								BM_CHECKPOINT_NEEDED, 0);
@@ -9563,6 +9633,7 @@ buffer_readv_complete_one(PgAioTargetData *td, uint8 buf_off, Buffer buffer,
 	int			piv_flags;
 	uint8		active_slot = UINT8_MAX;
 	bool		selector_page_present = false;
+	XLogRecPtr	read_page_lsn = InvalidXLogRecPtr;
 
 	/* check that the buffer is in the expected state for a read */
 #ifdef USE_ASSERT_CHECKING
@@ -9634,6 +9705,8 @@ buffer_readv_complete_one(PgAioTargetData *td, uint8 buf_off, Buffer buffer,
 		}
 		else if (*failed_checksum)
 			*ignored_checksum = true;
+		if (!failed && !*zeroed_buffer)
+			read_page_lsn = PageGetLSN((Page) bufdata);
 
 		/* undo what we did above */
 #ifdef USE_VALGRIND
@@ -9686,7 +9759,9 @@ buffer_readv_complete_one(PgAioTargetData *td, uint8 buf_off, Buffer buffer,
 	else
 		TerminateBufferIOWithActiveSlot(buf_hdr, false, set_flag_bits, false,
 											true, active_slot,
-											selector_page_present);
+											selector_page_present,
+											!failed && !*zeroed_buffer,
+											read_page_lsn);
 
 	/*
 	 * Call the BUFFER_READ_DONE tracepoint in the callback, even though the

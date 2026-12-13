@@ -162,7 +162,107 @@ is($node->safe_psql('postgres',
 		q[SELECT payload FROM umbra_checkpoint_source_slot WHERE id = 1;]),
 	$marker, 'logical read follows the current selector');
 
-$checkpoint->quit;
+# A clean source must not be rewritten just because its new slot becomes dirty.
+my $clean_slot = read_active_slot($map_path, $block_size, $target_block);
+my $clean_source = read_physical_block($main_path, $block_size,
+	source_slot_block($target_block, $clean_slot));
+$node->safe_psql('postgres',
+	q[SELECT injection_points_attach('umbra-checkpoint-after-shift-epoch', 'wait')]);
+$checkpoint->query_until(qr/checkpoint_started_clean/,
+	q(\echo checkpoint_started_clean
+CHECKPOINT;
+\echo checkpoint_done_clean
+));
+$node->wait_for_event('checkpointer', 'umbra-checkpoint-after-shift-epoch');
+$node->safe_psql('postgres', q[
+UPDATE umbra_checkpoint_source_slot SET payload = 'clean-source-new' WHERE id = 1]);
+$node->safe_psql('postgres',
+	q[SELECT injection_points_wakeup('umbra-checkpoint-after-shift-epoch')]);
+$checkpoint->query_until(qr/checkpoint_done_clean/, '');
+$node->safe_psql('postgres',
+	q[SELECT injection_points_detach('umbra-checkpoint-after-shift-epoch')]);
+is(read_physical_block($main_path, $block_size,
+		source_slot_block($target_block, $clean_slot)), $clean_source,
+	'checkpoint does not overwrite a clean source after remap');
+
+SKIP:
+{
+	skip 'pg_buffercache extension not installed', 6
+	  unless $node->check_extension('pg_buffercache');
+	$node->safe_psql('postgres', 'CREATE EXTENSION pg_buffercache');
+	$node->safe_psql('postgres', 'CHECKPOINT');
+	my $baseline_slot = read_active_slot($map_path, $block_size, $target_block);
+	$node->safe_psql('postgres', q[
+UPDATE umbra_checkpoint_source_slot SET payload = 'old-pending' WHERE id = 1]);
+	my $old_slot = ($baseline_slot + 1) % 3;
+	$node->safe_psql('postgres',
+		q[SELECT injection_points_attach('umbra-checkpoint-after-shift-epoch', 'wait')]);
+	$checkpoint->query_until(qr/checkpoint_started_victim/,
+		q(\echo checkpoint_started_victim
+CHECKPOINT;
+\echo checkpoint_done_victim
+));
+	$node->wait_for_event('checkpointer', 'umbra-checkpoint-after-shift-epoch');
+	my $victim_marker = 'victim-new-page-marker';
+	$node->safe_psql('postgres', qq[
+UPDATE umbra_checkpoint_source_slot SET payload = '$victim_marker' WHERE id = 1]);
+	my $new_slot = ($old_slot + 1) % 3;
+	is($node->safe_psql('postgres', q[
+SELECT buffer_evicted AND buffer_flushed FROM pg_buffercache_evict(
+ (SELECT bufferid FROM pg_buffercache
+  WHERE relfilenode = pg_relation_filenode('umbra_checkpoint_source_slot')
+    AND relforknumber = 0 AND relblocknumber = 0))]), 't',
+		'evict the dirty remapped buffer before checkpoint selection');
+	ok(index(read_physical_block($main_path, $block_size,
+			source_slot_block($target_block, $old_slot)), $victim_marker) >= 0,
+		'eviction writes the pending source');
+	ok(index(read_physical_block($main_path, $block_size,
+			source_slot_block($target_block, $new_slot)), $victim_marker) >= 0,
+		'eviction also writes the active slot');
+	$node->safe_psql('postgres',
+		q[SELECT injection_points_wakeup('umbra-checkpoint-after-shift-epoch')]);
+	$checkpoint->query_until(qr/checkpoint_done_victim/, '');
+	$node->safe_psql('postgres',
+		q[SELECT injection_points_detach('umbra-checkpoint-after-shift-epoch')]);
+
+	# Selection has already queued the dirty source when the shift occurs.
+	$node->safe_psql('postgres', 'CHECKPOINT');
+	$baseline_slot = read_active_slot($map_path, $block_size, $target_block);
+	$node->safe_psql('postgres', q[
+UPDATE umbra_checkpoint_source_slot SET payload = 'queued-old' WHERE id = 1]);
+	$old_slot = ($baseline_slot + 1) % 3;
+	$node->safe_psql('postgres',
+		q[SELECT injection_points_attach('umbra-checkpoint-after-buffer-selection', 'wait')]);
+	$checkpoint->query_until(qr/checkpoint_started_queued/,
+		q(\echo checkpoint_started_queued
+CHECKPOINT;
+\echo checkpoint_done_queued
+));
+	$node->wait_for_event('checkpointer', 'umbra-checkpoint-after-buffer-selection');
+	my $queued_marker = 'queued-source-marker';
+	$node->safe_psql('postgres', qq[
+UPDATE umbra_checkpoint_source_slot SET payload = '$queued_marker' WHERE id = 1]);
+	$node->safe_psql('postgres',
+		q[SELECT injection_points_wakeup('umbra-checkpoint-after-buffer-selection')]);
+	$checkpoint->query_until(qr/checkpoint_done_queued/, '');
+	$node->safe_psql('postgres',
+		q[SELECT injection_points_detach('umbra-checkpoint-after-buffer-selection')]);
+	ok(index(read_physical_block($main_path, $block_size,
+			source_slot_block($target_block, $old_slot)), $queued_marker) >= 0,
+		'checkpoint writes the source queued before remap');
+	ok(index(read_physical_block($main_path, $block_size,
+			source_slot_block($target_block, ($old_slot + 1) % 3)), $queued_marker) < 0,
+		'checkpoint leaves the new active slot dirty');
+	$checkpoint->quit;
+	undef $checkpoint;
+	$node->stop('immediate');
+	$node->start;
+	is($node->safe_psql('postgres', q[
+SELECT payload FROM umbra_checkpoint_source_slot WHERE id = 1]),
+		$queued_marker, 'restart recovers the page after eviction and checkpoints');
+}
+
+$checkpoint->quit if defined $checkpoint;
 $node->stop;
 
 done_testing();
