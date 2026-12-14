@@ -555,6 +555,7 @@ typedef struct XLogCtlData
 	CheckPoint	lastCheckPoint;
 #ifdef USE_UMBRA
 	bool		lastInvalidPageSnapshot;
+	bool		lastCheckPointIsShutdown;
 #endif
 
 	/*
@@ -8322,6 +8323,7 @@ RecoveryRestartPoint(const CheckPoint *checkPoint, XLogReaderState *record)
 	XLogCtl->lastCheckPoint = *checkPoint;
 #ifdef USE_UMBRA
 	XLogCtl->lastInvalidPageSnapshot = required;
+	XLogCtl->lastCheckPointIsShutdown = shutdown;
 #endif
 	SpinLockRelease(&XLogCtl->info_lck);
 #ifdef USE_UMBRA
@@ -8333,11 +8335,9 @@ RecoveryRestartPoint(const CheckPoint *checkPoint, XLogReaderState *record)
 		 * completed request alone does not prove which entry was saved.
 		 */
 		if (IsUnderPostmaster)
-			RequestCheckpoint(CHECKPOINT_WAIT | CHECKPOINT_FAST |
-							  (shutdown ? CHECKPOINT_FLUSH_UNLOGGED : 0));
+			RequestCheckpoint(CHECKPOINT_WAIT | CHECKPOINT_FAST);
 		else
-			(void) CreateRestartPoint(CHECKPOINT_FAST |
-									  (shutdown ? CHECKPOINT_FLUSH_UNLOGGED : 0));
+			(void) CreateRestartPoint(CHECKPOINT_FAST);
 
 		if (!RecoveryEntryMatches(checkPoint, record->ReadRecPtr, true, required) ||
 			GetRedoRecPtr() != checkPoint->redo)
@@ -8366,6 +8366,7 @@ CreateRestartPointInternal(int flags)
 	CheckPoint	lastCheckPoint;
 #ifdef USE_UMBRA
 	bool		lastInvalidPageSnapshot;
+	bool		lastCheckPointIsShutdown;
 #endif
 	XLogRecPtr	PriorRedoPtr;
 #ifdef USE_UMBRA
@@ -8388,6 +8389,7 @@ CreateRestartPointInternal(int flags)
 	lastCheckPoint = XLogCtl->lastCheckPoint;
 #ifdef USE_UMBRA
 	lastInvalidPageSnapshot = XLogCtl->lastInvalidPageSnapshot;
+	lastCheckPointIsShutdown = XLogCtl->lastCheckPointIsShutdown;
 #endif
 	SpinLockRelease(&XLogCtl->info_lck);
 
@@ -8401,6 +8403,12 @@ CreateRestartPointInternal(int flags)
 				(errmsg_internal("skipping restartpoint, recovery has already ended")));
 		return false;
 	}
+
+#ifdef USE_UMBRA
+	/* Derive full buffer writeback from the atomically published candidate. */
+	if (lastCheckPointIsShutdown)
+		flags |= CHECKPOINT_FLUSH_UNLOGGED;
+#endif
 
 	/*
 	 * If the last checkpoint record we've replayed is already our last
@@ -8452,7 +8460,7 @@ CreateRestartPointInternal(int flags)
 	WALInsertLockRelease();
 #else
 	/* Shutdown checkpoint REDO has no separate Start buffer pass. */
-	if (flags & CHECKPOINT_FLUSH_UNLOGGED)
+	if (lastCheckPointIsShutdown)
 		CheckPointBuffersShiftEpochBegin();
 #endif
 
@@ -8474,7 +8482,7 @@ CreateRestartPointInternal(int flags)
 
 #ifdef USE_UMBRA
 	CheckPointGuts(lastCheckPoint.redo, flags,
-				   (flags & CHECKPOINT_FLUSH_UNLOGGED) != 0);
+				   lastCheckPointIsShutdown);
 #else
 	CheckPointGuts(lastCheckPoint.redo, flags, true);
 #endif
