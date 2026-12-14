@@ -198,6 +198,8 @@ static void CheckArchiveTimeout(void);
 static bool IsCheckpointOnSchedule(double progress);
 #ifdef USE_UMBRA
 static void RecoveryBufferWriteback(void);
+static void RecoveryBufferWritebackPass(XLogRecPtr redo,
+										bool notify_startup);
 #endif
 static bool FastCheckpointRequested(void);
 static bool CompactCheckpointerRequestQueue(void);
@@ -1078,9 +1080,12 @@ RequestRecoveryBufferWriteback(XLogRecPtr redo)
 	CheckpointerShmemStruct *cps = CheckpointerShmem;
 	ProcNumber	checkpointer;
 
-	/* Standalone recovery relies on the end-of-recovery checkpoint. */
+	/* Without a checkpointer, perform the Start buffer pass synchronously. */
 	if (!IsUnderPostmaster)
+	{
+		RecoveryBufferWritebackPass(redo, false);
 		return;
+	}
 
 	WaitForRecoveryBuffers(false);
 	SpinLockAcquire(&cps->ckpt_lck);
@@ -1100,26 +1105,21 @@ RequestRecoveryBufferWriteback(XLogRecPtr redo)
  * consume checkpoint requests or authorize release of a physical version.
  */
 static void
-RecoveryBufferWriteback(void)
+RecoveryBufferWritebackPass(XLogRecPtr redo, bool notify_startup)
 {
 	CheckpointerShmemStruct *cps = CheckpointerShmem;
-	XLogRecPtr	redo;
-
-	SpinLockAcquire(&cps->ckpt_lck);
-	redo = cps->recovery_redo;
-	SpinLockRelease(&cps->ckpt_lck);
-	if (!XLogRecPtrIsValid(redo))
-		return;
 
 	PG_TRY();
 	{
 		CheckPointBuffersShiftEpochBegin();
 		CheckPointBuffersPrepare(CHECKPOINT_FAST);
-		SpinLockAcquire(&cps->ckpt_lck);
-		cps->recovery_selected = true;
-		SpinLockRelease(&cps->ckpt_lck);
-		ConditionVariableBroadcast(&cps->recovery_cv);
-
+		if (notify_startup)
+		{
+			SpinLockAcquire(&cps->ckpt_lck);
+			cps->recovery_selected = true;
+			SpinLockRelease(&cps->ckpt_lck);
+			ConditionVariableBroadcast(&cps->recovery_cv);
+		}
 		elog(DEBUG1, "Umbra recovery buffer selection at %X/%08X",
 			 LSN_FORMAT_ARGS(redo));
 		INJECTION_POINT("umbra-recovery-after-buffer-selection", NULL);
@@ -1137,6 +1137,25 @@ RecoveryBufferWriteback(void)
 			 LSN_FORMAT_ARGS(redo), edata->message);
 	}
 	PG_END_TRY();
+}
+
+/*
+ * Run only the data-page pass.  Do not advance RedoRecPtr, publish MAP,
+ * consume checkpoint requests or authorize release of a physical version.
+ */
+static void
+RecoveryBufferWriteback(void)
+{
+	CheckpointerShmemStruct *cps = CheckpointerShmem;
+	XLogRecPtr	redo;
+
+	SpinLockAcquire(&cps->ckpt_lck);
+	redo = cps->recovery_redo;
+	SpinLockRelease(&cps->ckpt_lck);
+	if (!XLogRecPtrIsValid(redo))
+		return;
+
+	RecoveryBufferWritebackPass(redo, true);
 
 	SpinLockAcquire(&cps->ckpt_lck);
 	cps->recovery_redo = InvalidXLogRecPtr;

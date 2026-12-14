@@ -707,7 +707,8 @@ static void CreateEndOfRecoveryRecord(void);
 static XLogRecPtr CreateOverwriteContrecordRecord(XLogRecPtr aborted_lsn,
 												  XLogRecPtr pagePtr,
 												  TimeLineID newTLI);
-static void CheckPointGuts(XLogRecPtr checkPointRedo, int flags);
+static void CheckPointGuts(XLogRecPtr checkPointRedo, int flags,
+						   bool write_buffers);
 static void KeepLogSeg(XLogRecPtr recptr, XLogSegNo *logSegNo);
 
 static void AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli,
@@ -7820,7 +7821,7 @@ CreateCheckPointInternal(int flags)
 	}
 	pfree(vxids);
 
-	CheckPointGuts(checkPoint.redo, flags);
+	CheckPointGuts(checkPoint.redo, flags, true);
 #ifdef USE_UMBRA
 	if (flags & CHECKPOINT_END_OF_RECOVERY)
 		INJECTION_POINT("umbra-end-of-recovery-after-sync", NULL);
@@ -8166,7 +8167,7 @@ CreateOverwriteContrecordRecord(XLogRecPtr aborted_lsn, XLogRecPtr pagePtr,
  * recovery restartpoints.
  */
 static void
-CheckPointGuts(XLogRecPtr checkPointRedo, int flags)
+CheckPointGuts(XLogRecPtr checkPointRedo, int flags, bool write_buffers)
 {
 	CheckPointRelationMap();
 	CheckPointReplicationSlots(flags & CHECKPOINT_IS_SHUTDOWN);
@@ -8184,22 +8185,28 @@ CheckPointGuts(XLogRecPtr checkPointRedo, int flags)
 	CheckPointPredicate();
 
 	/*
-	 * CheckPointBuffers establishes the ordinary data-page half of the
-	 * checkpoint before an smgr can publish implementation-private metadata.
-	 * The required order is:
+	 * A primary checkpoint and end-of-recovery checkpoint select and write
+	 * their data buffers here.  A postmaster restartpoint has already completed
+	 * the recovery-start buffer pass; its End persists that pass and the other
+	 * checkpoint state without selecting buffers a second time.  Standalone
+	 * recovery has no checkpointer, so it performs the buffer pass synchronously
+	 * when processing Start.
+	 *
+	 * For paths that write buffers, a private smgr callback may flush metadata
+	 * that identifies or makes a set of data pages reachable.  Preserve the
+	 * ordering:
 	 *
 	 *   ordinary shared buffers -> selected-smgr private checkpoint state
-	 *
-	 * A private callback may flush metadata that identifies or makes a set of
-	 * data pages reachable.  It must therefore stay after CheckPointBuffers;
-	 * it must not take over ordinary buffer writeback or reverse this order.
 	 */
+	if (write_buffers)
+	{
 #ifdef USE_UMBRA
-	INJECTION_POINT("umbra-checkpoint-after-shift-epoch", NULL);
-	CheckPointBuffersPrepare(flags);
-	INJECTION_POINT("umbra-checkpoint-after-buffer-selection", NULL);
+		INJECTION_POINT("umbra-checkpoint-after-shift-epoch", NULL);
+		CheckPointBuffersPrepare(flags);
+		INJECTION_POINT("umbra-checkpoint-after-buffer-selection", NULL);
 #endif
-	CheckPointBuffers(flags);
+		CheckPointBuffers(flags);
+	}
 	smgrcheckpoint();
 
 	/* Perform all queued up fsyncs */
@@ -8404,10 +8411,7 @@ CreateRestartPointInternal(int flags)
 		return false;
 	}
 
-#ifdef USE_UMBRA
-	/* Selection needs an epoch, but the old redo boundary is still live. */
-	CheckPointBuffersShiftEpochBegin();
-#else
+#ifndef USE_UMBRA
 	/*
 	 * Update the shared RedoRecPtr so that the startup process can calculate
 	 * the number of segments replayed since last restartpoint, and request a
@@ -8441,7 +8445,11 @@ CreateRestartPointInternal(int flags)
 	/* Update the process title */
 	update_checkpoint_display(flags, true, false);
 
-	CheckPointGuts(lastCheckPoint.redo, flags);
+#ifdef USE_UMBRA
+	CheckPointGuts(lastCheckPoint.redo, flags, false);
+#else
+	CheckPointGuts(lastCheckPoint.redo, flags, true);
+#endif
 #ifdef USE_UMBRA
 	if (lastInvalidPageSnapshot)
 		XLogPersistInvalidPages(lastCheckPoint.redo, lastCheckPoint.ThisTimeLineID);
