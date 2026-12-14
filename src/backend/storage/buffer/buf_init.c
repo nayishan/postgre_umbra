@@ -29,6 +29,7 @@ CkptSortItem *CkptBufferIds;
 #ifdef USE_UMBRA
 pg_atomic_uint64 *CkptBufferCaptureEpoch;
 UmbraBufferWritebackState *UmbraBufferWritebackStates;
+UmbraBufferWritebackStats *UmbraBufferWritebackCounters;
 #endif
 
 static void BufferManagerShmemRequest(void *arg);
@@ -122,6 +123,10 @@ BufferManagerShmemRequest(void *arg)
 					   .size = sizeof(pg_atomic_uint64),
 					   .ptr = (void **) &CkptBufferCaptureEpoch,
 		);
+		ShmemRequestStruct(.name = "Umbra Buffer Writeback Counters",
+					   .size = sizeof(UmbraBufferWritebackStats),
+					   .ptr = (void **) &UmbraBufferWritebackCounters,
+		);
 #endif
 }
 
@@ -136,6 +141,10 @@ BufferManagerShmemInit(void *arg)
 {
 #ifdef USE_UMBRA
 	pg_atomic_init_u64(CkptBufferCaptureEpoch, 0);
+	pg_atomic_init_u64(&UmbraBufferWritebackCounters->source_pending_created, 0);
+	pg_atomic_init_u64(&UmbraBufferWritebackCounters->checkpoint_source_writes, 0);
+	pg_atomic_init_u64(&UmbraBufferWritebackCounters->backend_source_active_pairs, 0);
+	pg_atomic_init_u64(&UmbraBufferWritebackCounters->client_source_active_pairs, 0);
 #endif
 
 	/*

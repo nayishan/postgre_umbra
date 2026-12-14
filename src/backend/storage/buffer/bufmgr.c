@@ -715,6 +715,14 @@ static void FlushBuffer(BufferDesc *buf, SMgrRelation reln,
 	(UMBRA_BUFFER_STATE_EPOCH_MASK >> UMBRA_BUFFER_STATE_EPOCH_SHIFT)
 static bool CkptBufferIdsPrepared = false;
 static int	CkptBufferIdsPreparedCount = 0;
+typedef struct UmbraBufferWritebackStatsSnapshot
+{
+	uint64		source_pending_created;
+	uint64		checkpoint_source_writes;
+	uint64		backend_source_active_pairs;
+	uint64		client_source_active_pairs;
+} UmbraBufferWritebackStatsSnapshot;
+static UmbraBufferWritebackStatsSnapshot CheckpointUmbraWritebackStatsStart;
 static uint64 CheckpointBufferActiveEpoch(void);
 static void CheckpointBufferCaptureBegin(void);
 static void CheckpointBufferCaptureEnd(void);
@@ -4076,6 +4084,19 @@ CheckPointBuffersPrepare(int flags)
 void
 CheckPointBuffersShiftEpochBegin(void)
 {
+	CheckpointUmbraWritebackStatsStart.source_pending_created =
+		pg_atomic_read_u64(
+			&UmbraBufferWritebackCounters->source_pending_created);
+	CheckpointUmbraWritebackStatsStart.checkpoint_source_writes =
+		pg_atomic_read_u64(
+			&UmbraBufferWritebackCounters->checkpoint_source_writes);
+	CheckpointUmbraWritebackStatsStart.backend_source_active_pairs =
+		pg_atomic_read_u64(
+			&UmbraBufferWritebackCounters->backend_source_active_pairs);
+	CheckpointUmbraWritebackStatsStart.client_source_active_pairs =
+		pg_atomic_read_u64(
+			&UmbraBufferWritebackCounters->client_source_active_pairs);
+
 	CheckpointBufferCaptureBegin();
 }
 
@@ -4194,7 +4215,11 @@ BufferPublishUmbraSlotShift(Buffer buffer, XLogRecPtr shift_end_lsn,
 		writeback->source_pending =
 			UmbraSourceNeedsWriteback(writeback, page_lsn);
 		if (writeback->source_pending)
+		{
 			set_bits |= BM_CHECKPOINT_NEEDED;
+			pg_atomic_fetch_add_u64(
+				&UmbraBufferWritebackCounters->source_pending_created, 1);
+		}
 		else if (!InRecovery)
 			clear_bits |= BM_CHECKPOINT_NEEDED;
 	}
@@ -5023,6 +5048,18 @@ FlushBuffer(BufferDesc *buf, SMgrRelation reln, IOObject io_object,
 	if (checkpoint_directed)
 	{
 		uint64		buf_state = LockBufHdr(buf);
+
+		if (checkpoint_flush)
+			pg_atomic_fetch_add_u64(
+				&UmbraBufferWritebackCounters->checkpoint_source_writes, 1);
+		else
+		{
+			pg_atomic_fetch_add_u64(
+				&UmbraBufferWritebackCounters->backend_source_active_pairs, 1);
+			if (AmRegularBackendProcess())
+				pg_atomic_fetch_add_u64(
+					&UmbraBufferWritebackCounters->client_source_active_pairs, 1);
+		}
 
 		Assert(UmbraBufferWritebackStates[buf->buf_id].source_pending);
 		Assert(UmbraBufferWritebackStates[buf->buf_id].source_slot ==
@@ -8956,6 +8993,34 @@ LogCheckpointPhysicalWritebackStats(WritebackContext *wb_context)
 		 p95_run_blocks,
 		 (unsigned long long) wb_context->max_run_blocks);
 }
+
+#ifdef USE_UMBRA
+void
+LogCheckpointUmbraWritebackStats(void)
+{
+	UmbraBufferWritebackStats *stats = UmbraBufferWritebackCounters;
+	uint64		pending_created =
+		pg_atomic_read_u64(&stats->source_pending_created) -
+		CheckpointUmbraWritebackStatsStart.source_pending_created;
+	uint64		checkpoint_source_writes =
+		pg_atomic_read_u64(&stats->checkpoint_source_writes) -
+		CheckpointUmbraWritebackStatsStart.checkpoint_source_writes;
+	uint64		backend_source_active_pairs =
+		pg_atomic_read_u64(&stats->backend_source_active_pairs) -
+		CheckpointUmbraWritebackStatsStart.backend_source_active_pairs;
+	uint64		client_source_active_pairs =
+		pg_atomic_read_u64(&stats->client_source_active_pairs) -
+		CheckpointUmbraWritebackStatsStart.client_source_active_pairs;
+
+	elog(LOG, "checkpoint Umbra source writeback: "
+		 "pending_created=%llu checkpoint_source=%llu "
+		 "backend_source_active_pairs=%llu client_source_active_pairs=%llu",
+		 (unsigned long long) pending_created,
+		 (unsigned long long) checkpoint_source_writes,
+		 (unsigned long long) backend_source_active_pairs,
+		 (unsigned long long) client_source_active_pairs);
+}
+#endif
 
 /* ResourceOwner callbacks */
 

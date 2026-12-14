@@ -7328,6 +7328,10 @@ LogCheckpointEnd(bool restartpoint, int flags)
 						(int) (CheckPointDistanceEstimate / 1024.0),
 						LSN_FORMAT_ARGS(ControlFile->checkPoint),
 						LSN_FORMAT_ARGS(ControlFile->checkPointCopy.redo))));
+
+#ifdef USE_UMBRA
+	LogCheckpointUmbraWritebackStats();
+#endif
 }
 
 /*

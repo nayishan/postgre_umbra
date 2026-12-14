@@ -296,6 +296,7 @@ extern void BufferPrepareUmbraRedoSlot(Buffer buffer, uint8 active_slot,
 extern void CheckPointBuffersShiftEpochBegin(void);
 extern void CheckPointBuffersPrepare(int flags);
 extern void CheckPointBuffersAbort(void);
+extern void LogCheckpointUmbraWritebackStats(void);
 extern void BufferPublishUmbraSlotShift(Buffer buffer, XLogRecPtr shift_end_lsn,
 										uint8 source_slot,
 										uint8 target_slot,

@@ -398,6 +398,15 @@ typedef struct UmbraBufferWritebackState
 	bool		source_pending;
 	uint8		source_slot;	/* fixed at shift, valid while source_pending */
 } UmbraBufferWritebackState;
+
+/* Low-volume counters for checkpoint source-slot writeback diagnostics. */
+typedef struct UmbraBufferWritebackStats
+{
+	pg_atomic_uint64 source_pending_created;
+	pg_atomic_uint64 checkpoint_source_writes;
+	pg_atomic_uint64 backend_source_active_pairs;
+	pg_atomic_uint64 client_source_active_pairs;
+} UmbraBufferWritebackStats;
 #endif
 
 typedef union BufferDescPadded
@@ -460,6 +469,7 @@ extern PGDLLIMPORT WritebackContext BackendWritebackContext;
 #ifdef USE_UMBRA
 extern PGDLLIMPORT pg_atomic_uint64 *CkptBufferCaptureEpoch;
 extern PGDLLIMPORT UmbraBufferWritebackState *UmbraBufferWritebackStates;
+extern PGDLLIMPORT UmbraBufferWritebackStats *UmbraBufferWritebackCounters;
 #endif
 
 /* in localbuf.c */
