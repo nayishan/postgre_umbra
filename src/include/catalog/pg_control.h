@@ -22,7 +22,15 @@
 
 
 /* Version identifier for this pg_control format */
+#ifdef USE_UMBRA
+#define PG_CONTROL_VERSION	1903
+#define PG_CONTROL_LEGACY_VERSION	1902
+#define PG_CONTROL_VERSION_READABLE(v) \
+	((v) == PG_CONTROL_VERSION || (v) == PG_CONTROL_LEGACY_VERSION)
+#else
 #define PG_CONTROL_VERSION	1902
+#define PG_CONTROL_VERSION_READABLE(v) ((v) == PG_CONTROL_VERSION)
+#endif
 
 /* Nonce key length, see below */
 #define MOCK_AUTH_NONCE_LEN		32
@@ -247,9 +255,20 @@ typedef struct ControlFileData
 	 */
 	char		mock_authentication_nonce[MOCK_AUTH_NONCE_LEN];
 
+#ifdef USE_UMBRA
+	/* Uses the first byte of the former padding before crc. */
+	uint8		invalidPageSnapshot;	/* 0: empty, 1: sidecar required */
+#endif
+
 	/* CRC of all above ... MUST BE LAST! */
 	pg_crc32c	crc;
 } ControlFileData;
+
+#ifdef USE_UMBRA
+StaticAssertDecl(offsetof(ControlFileData, crc) ==
+				 TYPEALIGN(ALIGNOF_INT, offsetof(ControlFileData, invalidPageSnapshot)),
+				 "Umbra snapshot flag must not move the legacy control CRC");
+#endif
 
 /*
  * Maximum safe value of sizeof(ControlFileData).  For reliability's sake,

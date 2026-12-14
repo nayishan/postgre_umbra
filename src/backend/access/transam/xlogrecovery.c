@@ -172,6 +172,9 @@ static XLogRecPtr CheckPointLoc = InvalidXLogRecPtr;
 static TimeLineID CheckPointTLI = 0;
 static XLogRecPtr RedoStartLSN = InvalidXLogRecPtr;
 static TimeLineID RedoStartTLI = 0;
+#ifdef USE_UMBRA
+static bool backupInvalidPageSnapshot;
+#endif
 
 /*
  * Local copy of SharedHotStandbyActive variable. False actually means "not
@@ -902,6 +905,13 @@ InitWalRecovery(ControlFileData *ControlFile, bool *wasShutdown_ptr,
 								recoveryTargetTLI)));
 			ControlFile->state = DB_IN_CRASH_RECOVERY;
 		}
+#ifdef USE_UMBRA
+		/* A backup label can select an older entry than pg_control. */
+		if (haveBackupLabel)
+			ControlFile->invalidPageSnapshot = backupInvalidPageSnapshot;
+		if (ControlFile->invalidPageSnapshot)
+			XLogRestoreInvalidPages(checkPoint.redo, checkPoint.ThisTimeLineID);
+#endif
 		ControlFile->checkPoint = CheckPointLoc;
 		ControlFile->checkPointCopy = checkPoint;
 		if (InArchiveRecovery)
@@ -1283,6 +1293,14 @@ read_backup_label(XLogRecPtr *checkPointLoc, TimeLineID *backupLabelTLI,
 								 tli_from_file, BACKUP_LABEL_FILE)));
 	}
 
+#ifdef USE_UMBRA
+	if (fscanf(lfp, "UMBRA INVALID PAGES: %u\n", &lo) == 1)
+	{
+		if (lo != 1)
+			elog(FATAL, "invalid Umbra snapshot flag in backup label");
+		backupInvalidPageSnapshot = true;
+	}
+#endif
 	if (fscanf(lfp, "INCREMENTAL FROM LSN: %X/%08X\n", &hi, &lo) > 0)
 		ereport(FATAL,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -1843,6 +1861,10 @@ PerformWalRecovery(void)
 			}
 		}
 
+#ifdef USE_UMBRA
+		/* Drain even an unmatched Start before leaving replay. */
+		WaitForRecoveryBufferWriteback();
+#endif
 		RmgrCleanup();
 
 #ifdef USE_UMBRA
@@ -2055,6 +2077,19 @@ xlogrecovery_redo(XLogReaderState *record, TimeLineID replayTLI)
 	XLogRecPtr	lsn = record->EndRecPtr;
 
 	Assert(XLogRecGetRmid(record) == RM_XLOG_ID);
+
+#ifdef USE_UMBRA
+	/* Use the entry chosen by recovery, including backup_label starts. */
+	if (info == XLOG_CHECKPOINT_REDO)
+	{
+		if (record->ReadRecPtr != RedoStartLSN || replayTLI != RedoStartTLI)
+		{
+			XLogCaptureInvalidPages(record->ReadRecPtr, replayTLI);
+			RequestRecoveryBufferWriteback(record->ReadRecPtr);
+		}
+		return;
+	}
+#endif
 
 	if (info == XLOG_OVERWRITE_CONTRECORD)
 	{

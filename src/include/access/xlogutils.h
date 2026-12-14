@@ -60,6 +60,15 @@ extern PGDLLIMPORT HotStandbyState standbyState;
 #define InHotStandby (standbyState >= STANDBY_SNAPSHOT_PENDING)
 
 
+#ifdef USE_UMBRA
+extern void XLogDiscardInvalidPageCandidate(void);
+extern void XLogCaptureInvalidPages(XLogRecPtr redo, TimeLineID tli);
+extern bool XLogInvalidPageSnapshotMatches(XLogRecPtr redo, TimeLineID tli,
+										  bool *required);
+extern void XLogPersistInvalidPages(XLogRecPtr redo, TimeLineID tli);
+extern void XLogRemoveInvalidPagesFile(XLogRecPtr redo, TimeLineID tli);
+extern void XLogRestoreInvalidPages(XLogRecPtr redo, TimeLineID tli);
+#endif
 extern bool XLogHaveInvalidPages(void);
 extern void XLogCheckInvalidPages(void);
 extern void XLogRecordInvalidPage(RelFileLocator locator, ForkNumber forkno,

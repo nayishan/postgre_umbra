@@ -167,7 +167,7 @@ main(int argc, char *argv[])
 
 	/* get a copy of the control file */
 	ControlFile = get_controlfile(DataDir, &crc_ok);
-	if (ControlFile->pg_control_version != PG_CONTROL_VERSION)
+	if (!PG_CONTROL_VERSION_READABLE(ControlFile->pg_control_version))
 	{
 		pg_log_warning("control file version (%u) does not match the version understood by this program (%u)",
 					   ControlFile->pg_control_version, PG_CONTROL_VERSION);

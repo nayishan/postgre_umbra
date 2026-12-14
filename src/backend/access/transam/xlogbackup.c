@@ -66,6 +66,11 @@ build_backup_content(BackupState *state, bool ishistoryfile)
 	appendStringInfo(&result, "LABEL: %s\n", state->name);
 	appendStringInfo(&result, "START TIMELINE: %u\n", state->starttli);
 
+#ifdef USE_UMBRA
+	if (state->invalidPageSnapshot)
+		appendStringInfoString(&result, "UMBRA INVALID PAGES: 1\n");
+#endif
+
 	if (ishistoryfile)
 	{
 		char		stopstrfbuf[128];

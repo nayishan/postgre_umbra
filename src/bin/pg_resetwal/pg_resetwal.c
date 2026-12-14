@@ -626,7 +626,7 @@ read_controlfile(void)
 	close(fd);
 
 	if (len >= sizeof(ControlFileData) &&
-		((ControlFileData *) buffer)->pg_control_version == PG_CONTROL_VERSION)
+		PG_CONTROL_VERSION_READABLE(((ControlFileData *) buffer)->pg_control_version))
 	{
 		/* Check the CRC. */
 		INIT_CRC32C(crc);
@@ -711,6 +711,9 @@ GuessControlValues(void)
 	ControlFile.state = DB_SHUTDOWNED;
 	ControlFile.time = (pg_time_t) time(NULL);
 	ControlFile.checkPoint = ControlFile.checkPointCopy.redo;
+#ifdef USE_UMBRA
+	ControlFile.invalidPageSnapshot = 0;
+#endif
 	ControlFile.unloggedLSN = FirstNormalUnloggedLSN;
 
 	/* minRecoveryPoint, backupStartPoint and backupEndPoint can be left zero */
@@ -913,6 +916,10 @@ RewriteControlFile(void)
 
 	ControlFile.state = DB_SHUTDOWNED;
 	ControlFile.checkPoint = ControlFile.checkPointCopy.redo;
+#ifdef USE_UMBRA
+	ControlFile.invalidPageSnapshot = 0;
+	ControlFile.pg_control_version = PG_CONTROL_VERSION;
+#endif
 	ControlFile.minRecoveryPoint = InvalidXLogRecPtr;
 	ControlFile.minRecoveryPointTLI = 0;
 	ControlFile.backupStartPoint = InvalidXLogRecPtr;

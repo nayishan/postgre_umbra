@@ -59,6 +59,10 @@ CREATE TABLE image_free_missing_main(id integer PRIMARY KEY, payload text)
   WITH (autovacuum_enabled = false, fillfactor = 50);
 INSERT INTO image_free_missing_main VALUES (1, 'initial');
 
+CREATE TABLE image_free_drop_during(id integer, payload text)
+  WITH (autovacuum_enabled = false, fillfactor = 50);
+INSERT INTO image_free_drop_during VALUES (1, 'initial');
+
 CREATE TABLE image_free_old_high(id integer PRIMARY KEY, payload text)
   WITH (autovacuum_enabled = false, fillfactor = 50);
 INSERT INTO image_free_old_high
@@ -108,6 +112,9 @@ is(0 + $node->safe_psql(
 UPDATE image_free_old_high SET payload = 'slot-one' WHERE id = $old_high_id
 RETURNING (ctid::text::point)[0]::integer;]),
 	$old_high_block, 'future-storage first update remains on its logical block');
+my $drop_path = $node->safe_psql('postgres',
+	q[SELECT pg_relation_filepath('image_free_drop_during')]);
+$node->safe_psql('postgres', q[UPDATE image_free_drop_during SET payload = 'first']);
 my $first_updates_end = $node->safe_psql(
 	'postgres', 'SELECT pg_current_wal_insert_lsn();');
 
@@ -122,6 +129,7 @@ CHECKPOINT;
 \echo checkpoint_done
 ));
 $node->wait_for_event('checkpointer', 'umbra-checkpoint-after-buffer-selection');
+$node->safe_psql('postgres', q[UPDATE image_free_drop_during SET payload = 'second']);
 my $image_free_start = $node->safe_psql(
 	'postgres', 'SELECT pg_current_wal_insert_lsn();');
 
@@ -154,7 +162,25 @@ is($node->safe_psql(
 		  . 'FROM pg_control_checkpoint();'),
 	't', 'crash redo excludes the first FPI shifts but includes image-free WAL');
 
+# Three references exist at Start. DROP removes one before End. Replaying
+# from Start must restore all three and repeat the same removal.
+my $control = $node->data_dir . '/global/pg_control';
+my $saved = $node->basedir . '/before_invalid_checkpoint';
+copy($control, $saved) or BAIL_OUT("save recovery entry: $!");
+my $point = 'umbra-checkpoint-after-buffer-selection';
+$node->safe_psql('postgres', "SELECT injection_points_attach('$point', 'wait')");
+$checkpoint = $node->background_psql('postgres');
+$checkpoint->query_until(qr/snapshot_start/, q(\echo snapshot_start
+CHECKPOINT;
+\echo snapshot_end
+));
+$node->wait_for_event('checkpointer', $point);
+$node->safe_psql('postgres', 'DROP TABLE image_free_drop_during');
+$node->safe_psql('postgres', "SELECT injection_points_wakeup('$point')");
+$checkpoint->query_until(qr/snapshot_end/, '');
+$checkpoint->quit;
 $node->stop('immediate');
+copy($saved, $control) or BAIL_OUT("restore recovery entry: $!");
 
 my $missing_main_path = $node->data_dir . "/$missing_relpath";
 my $missing_map_path = $node->data_dir . "/${missing_relpath}_map";
@@ -199,5 +225,46 @@ is(file_sha256($old_high_main_path), $future_main_digest,
 	'image-free probing does not truncate or reset newer MAIN storage');
 is(file_sha256($old_high_map_path), $future_map_digest,
 	'image-free probing does not rewrite newer MAP storage');
+
+my $offset = -s $node->logfile;
+ok(!$node->start(fail_ok => 1), 'restart cannot forget unresolved references');
+ok($node->log_contains(qr/restored 3 invalid-page references/, $offset),
+	'restart loads the Start snapshot selected by pg_control');
+ok($node->log_contains(qr/page 0 of relation \Q$drop_path\E has been dropped/, $offset),
+	'DROP between Start and End removes the restored reference');
+ok($node->log_contains(qr/WAL contains references to invalid pages/, $offset),
+	'restored references still fail the consistency check');
+
+my @files = glob($node->data_dir . '/global/umbra_invalid_*');
+is(scalar @files, 1, 'one nonempty snapshot was published');
+my $snapshot = $files[0] or BAIL_OUT('missing snapshot');
+open(my $fh, '+<', $snapshot) or BAIL_OUT("open snapshot: $!");
+binmode($fh);
+seek($fh, -1, 2) or BAIL_OUT("seek checksum: $!");
+read($fh, my $byte, 1) == 1 or BAIL_OUT("read checksum: $!");
+seek($fh, -1, 2) or BAIL_OUT("seek checksum: $!");
+print $fh chr(ord($byte) ^ 1);
+close($fh);
+$offset = -s $node->logfile;
+ok(!$node->start(fail_ok => 1), 'reject a checksum mismatch');
+ok($node->log_contains(qr/corrupt invalid-page snapshot/, $offset),
+	'CRC is checked even when the size is correct');
+open($fh, '+<', $snapshot) or BAIL_OUT("open snapshot: $!");
+binmode($fh);
+seek($fh, -1, 2) or BAIL_OUT("seek checksum: $!");
+print $fh $byte;
+close($fh);
+open($fh, '>>', $snapshot) or BAIL_OUT("open snapshot: $!");
+print $fh "extra";
+close($fh) or BAIL_OUT("close snapshot: $!");
+$offset = -s $node->logfile;
+ok(!$node->start(fail_ok => 1), 'reject a corrupted snapshot');
+ok($node->log_contains(qr/corrupt invalid-page snapshot/, $offset),
+	'trailing data is rejected before replay');
+unlink($snapshot) or BAIL_OUT("remove snapshot: $!");
+$offset = -s $node->logfile;
+ok(!$node->start(fail_ok => 1), 'reject a missing required snapshot');
+ok($node->log_contains(qr/could not open required invalid-page snapshot/, $offset),
+	'missing snapshot is never treated as an empty set');
 
 done_testing();

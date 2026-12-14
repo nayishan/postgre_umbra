@@ -163,6 +163,192 @@ log_invalid_page(RelFileLocator locator, ForkNumber forkno, BlockNumber blkno,
 	}
 }
 
+#ifdef USE_UMBRA
+/*
+ * Only startup owns the hash.  Snapshot the first observation of each key
+ * before replaying any records beyond Start.  Empty sets are represented
+ * directly in pg_control.  Nonempty sets are rare (before consistency).
+ * Use fixed-width words, not HTAB entries with compiler-dependent padding.
+ */
+#define INVALID_PAGE_MAGIC	0x55495001	/* UIP, format 1 */
+
+static XLogRecPtr invalidPageRedo;
+static TimeLineID invalidPageTLI;
+static bool invalidPageRequired;
+
+static void
+InvalidPagePath(char *path, XLogRecPtr redo, TimeLineID tli)
+{
+	snprintf(path, MAXPGPATH, "global/umbra_invalid_%08X_%08X%08X",
+			 tli, LSN_FORMAT_ARGS(redo));
+}
+
+/* Called only after pg_control has durably advanced beyond this entry. */
+void
+XLogRemoveInvalidPagesFile(XLogRecPtr redo, TimeLineID tli)
+{
+	char		path[MAXPGPATH];
+
+	InvalidPagePath(path, redo, tli);
+	if (unlink(path) < 0 && errno != ENOENT)
+		elog(WARNING, "could not remove obsolete invalid-page snapshot \"%s\": %m", path);
+}
+
+static void
+InvalidPageHeader(uint32 *header, XLogRecPtr redo, TimeLineID tli)
+{
+	uint64		sysid = GetSystemIdentifier();
+
+	header[0] = INVALID_PAGE_MAGIC;
+	header[1] = sysid >> 32;
+	header[2] = (uint32) sysid;
+	header[3] = tli;
+	header[4] = redo >> 32;
+	header[5] = (uint32) redo;
+}
+
+/*
+ * Startup owns the candidate. A paired End waits for durable_rename before
+ * continuing; an interrupted primary checkpoint can leave only a temporary
+ * file here. Never remove a published snapshot via this path.
+ */
+void
+XLogDiscardInvalidPageCandidate(void)
+{
+	if (invalidPageRequired)
+	{
+		char		path[MAXPGPATH];
+		char		tmp[MAXPGPATH];
+
+		InvalidPagePath(path, invalidPageRedo, invalidPageTLI);
+		snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+		if (unlink(tmp) < 0 && errno != ENOENT)
+			elog(WARNING, "could not remove invalid-page candidate \"%s\": %m", tmp);
+	}
+	invalidPageRedo = InvalidXLogRecPtr;
+	invalidPageTLI = 0;
+	invalidPageRequired = false;
+}
+
+void
+XLogCaptureInvalidPages(XLogRecPtr redo, TimeLineID tli)
+{
+	char		path[MAXPGPATH];
+	char		tmp[MAXPGPATH];
+	FILE	   *file;
+	uint32		header[7];
+	pg_crc32c	crc;
+	HASH_SEQ_STATUS scan;
+	xl_invalid_page *entry;
+
+	XLogDiscardInvalidPageCandidate();
+	invalidPageRedo = redo;
+	invalidPageTLI = tli;
+	invalidPageRequired = XLogHaveInvalidPages();
+	if (!invalidPageRequired)
+		return;
+
+	InvalidPagePath(path, redo, tli);
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	file = AllocateFile(tmp, PG_BINARY_W);
+	if (!file)
+		elog(PANIC, "could not create invalid-page snapshot \"%s\": %m", tmp);
+
+	InvalidPageHeader(header, redo, tli);
+	if (hash_get_num_entries(invalid_page_tab) > PG_UINT32_MAX)
+		elog(PANIC, "too many invalid-page references");
+	header[6] = hash_get_num_entries(invalid_page_tab);
+	INIT_CRC32C(crc);
+	COMP_CRC32C(crc, header, sizeof(header));
+	if (fwrite(header, sizeof(header), 1, file) != 1)
+		elog(PANIC, "could not write invalid-page snapshot \"%s\": %m", tmp);
+
+	hash_seq_init(&scan, invalid_page_tab);
+	while ((entry = hash_seq_search(&scan)) != NULL)
+	{
+		uint32		words[6] = {entry->key.locator.spcOid,
+			entry->key.locator.dbOid, entry->key.locator.relNumber,
+			entry->key.forkno, entry->key.blkno, entry->present};
+
+		COMP_CRC32C(crc, words, sizeof(words));
+		if (fwrite(words, sizeof(words), 1, file) != 1)
+			elog(PANIC, "could not write invalid-page snapshot \"%s\": %m", tmp);
+	}
+	FIN_CRC32C(crc);
+	if (fwrite(&crc, sizeof(crc), 1, file) != 1 || FreeFile(file) != 0)
+		elog(PANIC, "could not finish invalid-page snapshot \"%s\": %m", tmp);
+	elog(DEBUG1, "captured %u invalid-page references in \"%s\"", header[6], tmp);
+}
+
+/* Checkpointer syncs the closed candidate before publishing pg_control. */
+void
+XLogPersistInvalidPages(XLogRecPtr redo, TimeLineID tli)
+{
+	char		path[MAXPGPATH];
+	char		tmp[MAXPGPATH];
+
+	InvalidPagePath(path, redo, tli);
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	durable_rename(tmp, path, PANIC);
+}
+
+bool
+XLogInvalidPageSnapshotMatches(XLogRecPtr redo, TimeLineID tli, bool *required)
+{
+	bool		match = redo == invalidPageRedo && tli == invalidPageTLI;
+
+	*required = match && invalidPageRequired;
+	return match;
+}
+
+void
+XLogRestoreInvalidPages(XLogRecPtr redo, TimeLineID tli)
+{
+	char		path[MAXPGPATH];
+	uint32		header[7];
+	uint32		expected[6];
+	pg_crc32c	crc;
+	pg_crc32c	stored;
+	FILE	   *file;
+
+	Assert(!reachedConsistency && invalid_page_tab == NULL);
+	InvalidPagePath(path, redo, tli);
+	file = AllocateFile(path, PG_BINARY_R);
+	if (!file)
+		elog(FATAL, "could not open required invalid-page snapshot \"%s\": %m", path);
+	InvalidPageHeader(expected, redo, tli);
+	if (fread(header, sizeof(header), 1, file) != 1 ||
+		memcmp(header, expected, sizeof(expected)) != 0 || header[6] == 0)
+		elog(FATAL, "invalid header in invalid-page snapshot \"%s\"", path);
+
+	INIT_CRC32C(crc);
+	COMP_CRC32C(crc, header, sizeof(header));
+	for (uint32 i = 0; i < header[6]; i++)
+	{
+		uint32		words[6];
+		RelFileLocator locator;
+
+		if (fread(words, sizeof(words), 1, file) != 1 ||
+			words[3] > MAX_FORKNUM || !BlockNumberIsValid(words[4]) ||
+			words[5] > 1)
+			elog(FATAL, "invalid entry in invalid-page snapshot \"%s\"", path);
+		COMP_CRC32C(crc, words, sizeof(words));
+		locator.spcOid = words[0];
+		locator.dbOid = words[1];
+		locator.relNumber = words[2];
+		log_invalid_page(locator, words[3], words[4], words[5]);
+	}
+	FIN_CRC32C(crc);
+	if (fread(&stored, sizeof(stored), 1, file) != 1 ||
+		!EQ_CRC32C(stored, crc) || fgetc(file) != EOF || ferror(file) ||
+		hash_get_num_entries(invalid_page_tab) != header[6])
+		elog(FATAL, "corrupt invalid-page snapshot \"%s\"", path);
+	if (FreeFile(file) != 0)
+		elog(FATAL, "could not close invalid-page snapshot \"%s\": %m", path);
+	elog(DEBUG1, "restored %u invalid-page references from \"%s\"", header[6], path);
+}
+#endif
+
 /* Record a recovery dependency on a later DROP or covering TRUNCATE. */
 void
 XLogRecordInvalidPage(RelFileLocator locator, ForkNumber forkno,
@@ -405,7 +591,7 @@ XLogReadBufferForRedoExtended(XLogReaderState *record,
 		}
 		else
 		{
-			/* Materialize the old baseline before publishing the target. */
+			/* Read the source using the normal buffer materialization rules. */
 			if (!UmRedoSetActiveSlot(reln, forknum, blkno,
 								 blkref->source_slot))
 			{
@@ -417,7 +603,6 @@ XLogReadBufferForRedoExtended(XLogReaderState *record,
 									  prefetch_buffer);
 			if (BufferIsValid(*buf))
 			{
-				BufferRememberUmbraActiveSlot(*buf, blkref->source_slot, true);
 				if (mode != RBM_ZERO_AND_LOCK &&
 					mode != RBM_ZERO_AND_CLEANUP_LOCK)
 				{
@@ -426,16 +611,17 @@ XLogReadBufferForRedoExtended(XLogReaderState *record,
 					else
 						LockBuffer(*buf, BUFFER_LOCK_EXCLUSIVE);
 				}
-				MarkBufferDirty(*buf);
-				FlushOneBuffer(*buf);
+				BufferPrepareUmbraRedoSlot(*buf, blkref->source_slot, true);
+				BufferPublishUmbraSlotShift(*buf, record->EndRecPtr,
+											blkref->source_slot,
+											blkref->target_slot, true);
 				if (!UmRedoSlotShift(reln, forknum, blkno,
 									  blkref->source_slot,
 									  blkref->target_slot,
 									  record->EndRecPtr))
 					elog(PANIC,
 							 "Umbra selector disappeared during slot-shift redo");
-				/* Recovery keeps this shared buffer for normal backends. */
-				BufferRememberUmbraActiveSlot(*buf, blkref->target_slot, true);
+				/* BLK_DONE skips the delta, never the target write. */
 				MarkBufferDirty(*buf);
 				if (lsn <= PageGetLSN(BufferGetPage(*buf)))
 					return BLK_DONE;
@@ -457,7 +643,7 @@ XLogReadBufferForRedoExtended(XLogReaderState *record,
 			return BLK_NOTFOUND;
 #ifdef USE_UMBRA
 		if (blkref->has_slot_shift)
-			BufferRememberUmbraActiveSlot(*buf, blkref->target_slot, true);
+			BufferPrepareUmbraRedoSlot(*buf, blkref->target_slot, true);
 #endif
 		page = BufferGetPage(*buf);
 		if (!RestoreBlockImage(record, block_id, page))

@@ -270,8 +270,8 @@ ok(copy($primary->data_dir . '/global/pg_control', $saved_control),
 	'save the pre-cleanup crash-recovery start point');
 
 # This checkpoint is intentionally after the unresolved image-free records and
-# before the lifecycle WAL that clears them.  Replaying it must not publish a
-# restartpoint while the invalid-page dependencies are still outstanding.
+# before the lifecycle WAL that clears them. Only the later checkpoint has
+# a matching Start snapshot that permits publication with unresolved pages.
 $primary->safe_psql('postgres', 'CHECKPOINT');
 is($primary->safe_psql(
 		'postgres',
@@ -346,6 +346,8 @@ $primary->log_check(
 		qr/page $reuse_low_block of relation .*\/$reuse_filenode is uninitialized/,
 		qr/page $reuse_high_block of relation .*\/$reuse_filenode does not exist/,
 		qr/could not record restart point at .* because there are unresolved references to invalid pages/,
+		qr/captured [1-9]\d* invalid-page references/,
+		qr/recovery restart point at /,
 	]);
 
 is($primary->safe_psql(
@@ -365,5 +367,7 @@ is($primary->safe_psql(
 		  . 'FROM pg_control_checkpoint();'),
 	't', 'resolved dependencies permit a newer restartpoint');
 
+my @obsolete = glob($primary->data_dir . '/global/umbra_invalid_*');
+is(scalar @obsolete, 0, 'later checkpoint removes the obsolete snapshot');
 $primary->stop;
 done_testing();
