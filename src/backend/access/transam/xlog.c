@@ -8327,6 +8327,13 @@ RecoveryRestartPoint(const CheckPoint *checkPoint, XLogReaderState *record)
 #endif
 	SpinLockRelease(&XLogCtl->info_lck);
 #ifdef USE_UMBRA
+	/*
+	 * Allow tests to hold Startup after publishing a shutdown candidate but
+	 * before it requests a restartpoint.  This exposes the window in which a
+	 * timed restartpoint can service the candidate first.
+	 */
+	if (shutdown)
+		INJECTION_POINT("umbra-shutdown-candidate-published", NULL);
 
 	if (matched)
 	{

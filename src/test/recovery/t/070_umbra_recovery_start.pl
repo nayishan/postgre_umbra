@@ -133,17 +133,21 @@ $standby->stop('immediate');
 $standby->start;
 is($standby->safe_psql('postgres', 'SELECT v FROM start_test'),
 	'after-start', 'restart replays the overlapping update');
-# An ERROR in either half of the publication protocol must tear down this
-# server generation. The restarted startup process reports its actual entry.
-my @failures = ('umbra-checkpoint-after-buffer-selection',
-	'umbra-checkpoint-file-sync', $publish, $release);
+# An ERROR during recovery writeback, publication, or release must tear down
+# this server generation. The restarted startup process reports its actual entry.
+my @failures = ('umbra-recovery-after-buffer-selection',
+	$publish, $release);
+my $failure_index = 0;
 for my $point (@failures)
 {
+	$failure_index++;
 	my $prior = $standby->safe_psql('postgres',
 		'SELECT redo_lsn FROM pg_control_checkpoint()');
 	my $offset = -s $standby->logfile;
 	$standby->safe_psql('postgres',
 		"SELECT injection_points_attach('$point', 'error')");
+	$primary->safe_psql('postgres',
+		"UPDATE start_test SET v = 'failure-$failure_index'");
 	$primary->safe_psql('postgres', 'INSERT INTO end_test VALUES (2)');
 	$primary->safe_psql('postgres', 'CHECKPOINT');
 	my $candidate = $primary->safe_psql('postgres',
@@ -151,7 +155,9 @@ for my $point (@failures)
 	my $expected = $point eq $release ? $candidate : $prior;
 	my ($hi, $lo) = split('/', $expected);
 	my $lsn = sprintf('%X/%08X', hex($hi), hex($lo));
-	$standby->wait_for_log(qr/PANIC: .*Umbra checkpoint failed/, $offset);
+	$standby->wait_for_log(
+		qr/PANIC: .*(?:Umbra checkpoint failed|Umbra recovery writeback failed)/,
+		$offset);
 	$standby->wait_for_log(qr/database system is ready to accept read-only connections/,
 		$offset);
 	ok($standby->log_contains(qr/redo starts at \Q$lsn\E/, $offset),
@@ -162,6 +168,9 @@ for my $point (@failures)
 }
 is($standby->safe_psql('postgres', 'SELECT count(*) FROM end_test'),
 	1 + scalar @failures, 'every committed row survives the failed checkpoints exactly once');
+is($standby->safe_psql('postgres', 'SELECT v FROM start_test'),
+	'failure-' . scalar(@failures),
+	'the latest Umbra page update survives all failed restartpoints');
 $standby->stop;
 
 # Normal checkpoints must not retry in the same server generation either.
