@@ -4181,7 +4181,7 @@ BufferPublishUmbraSlotShift(Buffer buffer, XLogRecPtr shift_end_lsn,
 	Assert(UmbraNextActiveSlot(source_slot) == target_slot);
 	Assert(BufferIsPinned(buffer));
 
-	if (capture_checkpoint_shift && !InRecovery)
+	if (capture_checkpoint_shift)
 	{
 		epoch = CheckpointBufferActiveEpoch();
 		capture_epoch = epoch != 0 && shift_end_lsn > GetRedoRecPtr();
@@ -4205,7 +4205,7 @@ BufferPublishUmbraSlotShift(Buffer buffer, XLogRecPtr shift_end_lsn,
 	 * restartpoint.  A zero shift epoch means both versions must be
 	 * written on a full flush, even by the checkpointer.
 	 */
-	if (InRecovery || (capture_epoch && CheckpointBufferActiveEpoch() == epoch))
+	if (capture_epoch && CheckpointBufferActiveEpoch() == epoch)
 	{
 		/* A buffer can shift at most once in one checkpoint epoch. */
 		Assert(InRecovery || BufferDescGetCheckpointShiftEpoch(buf) != epoch);
@@ -4222,6 +4222,24 @@ BufferPublishUmbraSlotShift(Buffer buffer, XLogRecPtr shift_end_lsn,
 		}
 		else if (!InRecovery)
 			clear_bits |= BM_CHECKPOINT_NEEDED;
+	}
+	else if (InRecovery)
+	{
+		/*
+		 * Outside a registered Start pass, retain the durable recovery entry's
+		 * source protection.  Matched Start passes use the ordinary checkpoint
+		 * epoch path above.
+		 */
+		BufferDescSetCheckpointShiftEpoch(buf, 0);
+		writeback->source_slot = source_slot;
+		writeback->source_pending =
+			UmbraSourceNeedsWriteback(writeback, page_lsn);
+		if (writeback->source_pending)
+		{
+			set_bits |= BM_CHECKPOINT_NEEDED;
+			pg_atomic_fetch_add_u64(
+				&UmbraBufferWritebackCounters->source_pending_created, 1);
+		}
 	}
 	BufferDescSetUmbraActiveSlot(buf, target_slot, true);
 	writeback->active_materialized = false;
@@ -8442,6 +8460,13 @@ BufferPrepareUmbraRedoSlot(Buffer buffer, uint8 active_slot,
 	buf_state = LockBufHdr(buf);
 	if (UmbraBufferWritebackStates[buf->buf_id].source_pending)
 	{
+		/*
+		 * A recovery-entry Start doesn't run a local buffer pass.  Its
+		 * outstanding source debt can therefore reach the first Remap of a
+		 * later Start.  Startup may reach that Remap before the new pass has
+		 * selected this buffer.  Complete the old physical-version debt before
+		 * reusing the single SourcePending record for the new Remap.
+		 */
 		UnlockBufHdr(buf);
 		FlushOneBuffer(buffer);
 		buf_state = LockBufHdr(buf);

@@ -135,7 +135,7 @@ typedef struct
 #ifdef USE_UMBRA
 	/* Single producer (startup), serialized with restartpoints by this process. */
 	XLogRecPtr	recovery_redo;	/* invalid when idle, protected by ckpt_lck */
-	bool		recovery_selected;
+	bool		recovery_started;
 	ConditionVariable recovery_cv;
 #endif
 
@@ -1044,7 +1044,7 @@ CheckpointerShmemInit(void *arg)
  * and it drains the preceding request before reusing the slot.
  */
 static void
-WaitForRecoveryBuffers(bool selection_only)
+WaitForRecoveryBuffers(bool start_only)
 {
 	CheckpointerShmemStruct *cps = CheckpointerShmem;
 
@@ -1055,12 +1055,12 @@ WaitForRecoveryBuffers(bool selection_only)
 
 		SpinLockAcquire(&cps->ckpt_lck);
 		ready = !XLogRecPtrIsValid(cps->recovery_redo) ||
-			(selection_only && cps->recovery_selected);
+			(start_only && cps->recovery_started);
 		SpinLockRelease(&cps->ckpt_lck);
 		if (ready)
 			break;
 		ConditionVariableTimedSleep(&cps->recovery_cv, 100,
-									selection_only ? WAIT_EVENT_CHECKPOINT_START :
+									start_only ? WAIT_EVENT_CHECKPOINT_START :
 									WAIT_EVENT_CHECKPOINT_DONE);
 		ProcessStartupProcInterrupts();
 	}
@@ -1090,13 +1090,14 @@ RequestRecoveryBufferWriteback(XLogRecPtr redo)
 	WaitForRecoveryBuffers(false);
 	SpinLockAcquire(&cps->ckpt_lck);
 	cps->recovery_redo = redo;
-	cps->recovery_selected = false;
+	cps->recovery_started = false;
 	SpinLockRelease(&cps->ckpt_lck);
 
 	/* A not-yet-started checkpointer will see the request on entry. */
 	checkpointer = ProcGlobal->checkpointerProc;
 	if (checkpointer != INVALID_PROC_NUMBER)
 		SetLatch(&GetPGProcByNumber(checkpointer)->procLatch);
+	/* Wait only until the capture epoch is active, not for buffer selection. */
 	WaitForRecoveryBuffers(true);
 }
 
@@ -1112,14 +1113,15 @@ RecoveryBufferWritebackPass(XLogRecPtr redo, bool notify_startup)
 	PG_TRY();
 	{
 		CheckPointBuffersShiftEpochBegin();
-		CheckPointBuffersPrepare(CHECKPOINT_FAST);
 		if (notify_startup)
 		{
 			SpinLockAcquire(&cps->ckpt_lck);
-			cps->recovery_selected = true;
+			cps->recovery_started = true;
 			SpinLockRelease(&cps->ckpt_lck);
 			ConditionVariableBroadcast(&cps->recovery_cv);
 		}
+		INJECTION_POINT("umbra-recovery-after-capture-begin", NULL);
+		CheckPointBuffersPrepare(CHECKPOINT_FAST);
 		elog(DEBUG1, "Umbra recovery buffer selection at %X/%08X",
 			 LSN_FORMAT_ARGS(redo));
 		INJECTION_POINT("umbra-recovery-after-buffer-selection", NULL);

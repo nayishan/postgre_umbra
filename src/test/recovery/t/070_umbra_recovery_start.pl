@@ -1,6 +1,6 @@
 # Copyright (c) 2026, PostgreSQL Global Development Group
-# Hold both checkpointers between selection and writeback.  Replay must
-# process a remap before the primary emits the matching checkpoint End.
+# Hold the standby checkpointer after activating its capture epoch but before
+# selection.  Startup must replay multiple remaps before the primary End.
 
 use strict;
 use warnings FATAL => 'all';
@@ -30,7 +30,9 @@ $primary->safe_psql('postgres', q[
 CREATE EXTENSION injection_points;
 CREATE TABLE end_test (v int);
 CREATE TABLE start_test (v text) WITH (autovacuum_enabled = false);
+CREATE TABLE second_test (v text) WITH (autovacuum_enabled = false);
 INSERT INTO start_test VALUES ('initial');
+INSERT INTO second_test VALUES ('initial');
 ]);
 $primary->backup('base');
 my $standby = PostgreSQL::Test::Cluster->new('standby');
@@ -71,10 +73,14 @@ my $entry = $standby->safe_psql('postgres',
 	'SELECT redo_lsn FROM pg_control_checkpoint()');
 ok(!$standby->log_contains(qr/Umbra recovery buffer selection at /),
 	'backup recovery entry does not request a new buffer pass');
+my $capture = 'umbra-recovery-after-capture-begin';
 my $local = 'umbra-recovery-after-buffer-selection';
 my $remote = 'umbra-checkpoint-after-buffer-selection';
-$standby->safe_psql('postgres',
-	"SELECT injection_points_attach('$local', 'wait')");
+for my $point ($capture, $local)
+{
+	$standby->safe_psql('postgres',
+		"SELECT injection_points_attach('$point', 'wait')");
+}
 $primary->safe_psql('postgres',
 	"SELECT injection_points_attach('$remote', 'wait')");
 my $session = $primary->background_psql('postgres');
@@ -84,13 +90,16 @@ CHECKPOINT;
 ));
 $primary->wait_for_event('checkpointer', $remote);
 $primary->safe_psql('postgres', "UPDATE start_test SET v = 'after-start'");
-$standby->wait_for_event('checkpointer', $local);
+$primary->safe_psql('postgres', "UPDATE second_test SET v = 'after-start'");
+$standby->wait_for_event('checkpointer', $capture);
 $primary->wait_for_replay_catchup($standby);
 is($standby->safe_psql('postgres', 'SELECT v FROM start_test'),
-	'after-start', 'startup replays the remap while local writeback is paused');
+	'after-start', 'startup replays the first remap before selection begins');
+is($standby->safe_psql('postgres', 'SELECT v FROM second_test'),
+	'after-start', 'startup replays another remap before selection begins');
 is($standby->safe_psql('postgres', 'SELECT redo_lsn FROM pg_control_checkpoint()'),
-	$entry, 'selection does not publish a restartpoint');
-is(count_updated_slots(), 0, 'replay continues before physical writeback');
+	$entry, 'remaps before selection do not publish a restartpoint');
+is(count_updated_slots(), 0, 'REDO continues before physical writeback');
 
 my $publish = 'create-restart-point';
 my $release = 'umbra-restartpoint-before-release';
@@ -108,10 +117,14 @@ my $next = $primary->safe_psql('postgres',
 isnt($next, $entry, 'primary completed a new checkpoint');
 $primary->safe_psql('postgres', 'INSERT INTO end_test VALUES (1)');
 $primary->wait_for_catchup($standby, 'flush');
+$standby->safe_psql('postgres', "SELECT injection_points_wakeup('$capture')");
+$standby->wait_for_event('checkpointer', $local);
 $standby->safe_psql('postgres', "SELECT injection_points_wakeup('$local')");
 $standby->wait_for_event('checkpointer', $publish);
 $standby->safe_psql('postgres', "SELECT injection_points_detach('$local')");
-is(count_updated_slots(), 2, 'both physical writes precede publication');
+$standby->safe_psql('postgres', "SELECT injection_points_detach('$capture')");
+is(count_updated_slots(), 1,
+	'checkpoint writes required Old images without writing post-Start Active images');
 is($standby->safe_psql('postgres', 'SELECT redo_lsn FROM pg_control_checkpoint()'),
 	$entry, 'sync alone does not publish the candidate');
 is($standby->safe_psql('postgres', 'SELECT count(*) FROM end_test'),
@@ -133,6 +146,8 @@ $standby->stop('immediate');
 $standby->start;
 is($standby->safe_psql('postgres', 'SELECT v FROM start_test'),
 	'after-start', 'restart replays the overlapping update');
+is($standby->safe_psql('postgres', 'SELECT v FROM second_test'),
+	'after-start', 'restart replays the second pre-selection remap');
 # An ERROR during recovery writeback, publication, or release must tear down
 # this server generation. The restarted startup process reports its actual entry.
 my @failures = ('umbra-recovery-after-buffer-selection',
