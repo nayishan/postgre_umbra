@@ -291,7 +291,7 @@ extern char *DebugPrintBufferRefcount(Buffer buffer);
 #ifdef USE_UMBRA
 extern bool BufferGetUmbraActiveSlot(Buffer buffer, uint8 *active_slot,
 								 bool *selector_page_present);
-extern void BufferRememberUmbraActiveSlot(Buffer buffer, uint8 active_slot,
+extern void BufferPrepareUmbraRedoSlot(Buffer buffer, uint8 active_slot,
 								  bool selector_page_present);
 extern void CheckPointBuffersShiftEpochBegin(void);
 extern void CheckPointBuffersPrepare(int flags);

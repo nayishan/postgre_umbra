@@ -4122,6 +4122,21 @@ CheckpointBufferActiveEpoch(void)
 	return epoch_state & CKPT_BUFFER_EPOCH_MASK;
 }
 
+/*
+ * Decide coverage once, before installing the new active version.  The
+ * buffer tag and checkpoint shift epoch identify the obligation together
+ * with source_slot.  Later changes to the active PageLSN cannot cancel it.
+ * Caller holds the buffer header lock.
+ */
+static bool
+UmbraSourceNeedsWriteback(const UmbraBufferWritebackState *writeback,
+						  XLogRecPtr required_lsn)
+{
+	return !writeback->active_materialized ||
+		!XLogRecPtrIsValid(writeback->writeback_lsn) ||
+		writeback->writeback_lsn < required_lsn;
+}
+
 void
 BufferPublishUmbraSlotShift(Buffer buffer, XLogRecPtr shift_end_lsn,
 							uint8 source_slot,
@@ -4145,7 +4160,7 @@ BufferPublishUmbraSlotShift(Buffer buffer, XLogRecPtr shift_end_lsn,
 	Assert(UmbraNextActiveSlot(source_slot) == target_slot);
 	Assert(BufferIsPinned(buffer));
 
-	if (capture_checkpoint_shift)
+	if (capture_checkpoint_shift && !InRecovery)
 	{
 		epoch = CheckpointBufferActiveEpoch();
 		capture_epoch = epoch != 0 && shift_end_lsn > GetRedoRecPtr();
@@ -4158,20 +4173,32 @@ BufferPublishUmbraSlotShift(Buffer buffer, XLogRecPtr shift_end_lsn,
 	active_slot = BufferDescGetUmbraActiveSlot(buf);
 	Assert(!UmbraActiveSlotIsValid(active_slot) ||
 		   active_slot == source_slot || active_slot == target_slot);
-	BufferDescSetUmbraActiveSlot(buf, target_slot, true);
-	if (capture_epoch && CheckpointBufferActiveEpoch() == epoch)
+	/* A second shift must never discard an outstanding physical write. */
+	if (unlikely(writeback->source_pending))
+	{
+		UnlockBufHdr(buf);
+		elog(PANIC, "cannot shift Umbra slot with a pending source write");
+	}
+	/*
+	 * Replay can cross several primary checkpoints before a local
+	 * restartpoint.  A zero shift epoch means both versions must be
+	 * written on a full flush, even by the checkpointer.
+	 */
+	if (InRecovery || (capture_epoch && CheckpointBufferActiveEpoch() == epoch))
 	{
 		/* A buffer can shift at most once in one checkpoint epoch. */
-		Assert(BufferDescGetCheckpointShiftEpoch(buf) != epoch);
+		Assert(InRecovery || BufferDescGetCheckpointShiftEpoch(buf) != epoch);
 		BufferDescSetCheckpointShiftEpoch(buf, epoch);
 		/* The page LSN still describes the state before this WAL record. */
-		writeback->source_pending = !writeback->active_materialized ||
-			page_lsn > writeback->writeback_lsn;
+		writeback->source_slot = source_slot;
+		writeback->source_pending =
+			UmbraSourceNeedsWriteback(writeback, page_lsn);
 		if (writeback->source_pending)
 			set_bits |= BM_CHECKPOINT_NEEDED;
-		else
+		else if (!InRecovery)
 			clear_bits |= BM_CHECKPOINT_NEEDED;
 	}
+	BufferDescSetUmbraActiveSlot(buf, target_slot, true);
 	writeback->active_materialized = false;
 	writeback->writeback_lsn = InvalidXLogRecPtr;
 	UnlockBufHdrExt(buf, buf_state, set_bits, clear_bits, 0);
@@ -4910,16 +4937,18 @@ FlushBuffer(BufferDesc *buf, SMgrRelation reln, IOObject io_object,
 
 #ifdef USE_UMBRA
 	{
-		uint64		epoch;
+		UmbraBufferWritebackState *writeback =
+			&UmbraBufferWritebackStates[buf->buf_id];
 
 		(void) LockBufHdr(buf);
-		epoch = CheckpointBufferActiveEpoch();
 		active_slot = BufferDescGetUmbraActiveSlot(buf);
-		if (epoch != 0 &&
-			BufferDescGetCheckpointShiftEpoch(buf) == epoch &&
-			UmbraBufferWritebackStates[buf->buf_id].source_pending &&
-			UmbraActiveSlotIsValid(active_slot))
-			checkpoint_source_slot = UmbraPreviousActiveSlot(active_slot);
+		if (writeback->source_pending)
+		{
+			if (BufferDescGetCheckpointShiftEpoch(buf) == 0)
+				checkpoint_flush = false;
+			checkpoint_source_slot = writeback->source_slot;
+			Assert(UmbraNextActiveSlot(checkpoint_source_slot) == active_slot);
+		}
 		UnlockBufHdr(buf);
 	}
 #endif
@@ -4995,9 +5024,13 @@ FlushBuffer(BufferDesc *buf, SMgrRelation reln, IOObject io_object,
 	{
 		uint64		buf_state = LockBufHdr(buf);
 
+		Assert(UmbraBufferWritebackStates[buf->buf_id].source_pending);
+		Assert(UmbraBufferWritebackStates[buf->buf_id].source_slot ==
+			   checkpoint_source_slot);
 		/* Do not retry a completed source write if the active write fails. */
 		UmbraBufferWritebackStates[buf->buf_id].source_pending = false;
-		UnlockBufHdrExt(buf, buf_state, 0, BM_CHECKPOINT_NEEDED, 0);
+		UnlockBufHdrExt(buf, buf_state, 0,
+						checkpoint_flush ? BM_CHECKPOINT_NEEDED : 0, 0);
 		BufferWritebackTargetsAdd(writeback_targets, checkpoint_source_block,
 								  PENDING_WB_CHECKPOINT_SOURCE);
 		if (!checkpoint_flush)
@@ -8349,8 +8382,13 @@ BufferGetUmbraActiveSlot(Buffer buffer, uint8 *active_slot,
 	return true;
 }
 
+/*
+ * Replay holds the content lock.  Before another shift (including an FPI)
+ * can reuse the source field, finish any earlier deferred write using the
+ * still-current page and active slot.  Never hold the header lock over I/O.
+ */
 void
-BufferRememberUmbraActiveSlot(Buffer buffer, uint8 active_slot,
+BufferPrepareUmbraRedoSlot(Buffer buffer, uint8 active_slot,
 							  bool selector_page_present)
 {
 	BufferDesc *buf;
@@ -8363,7 +8401,15 @@ BufferRememberUmbraActiveSlot(Buffer buffer, uint8 active_slot,
 	Assert(selector_page_present || active_slot == 0);
 
 	buf = GetBufferDescriptor(buffer - 1);
+	Assert(InRecovery && BufferIsLockedByMe(buffer));
 	buf_state = LockBufHdr(buf);
+	if (UmbraBufferWritebackStates[buf->buf_id].source_pending)
+	{
+		UnlockBufHdr(buf);
+		FlushOneBuffer(buffer);
+		buf_state = LockBufHdr(buf);
+		Assert(!UmbraBufferWritebackStates[buf->buf_id].source_pending);
+	}
 	Assert(buf_state & BM_VALID);
 	if (BufferDescGetUmbraActiveSlot(buf) != active_slot)
 	{

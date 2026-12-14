@@ -15,6 +15,7 @@
 #ifndef _BGWRITER_H
 #define _BGWRITER_H
 
+#include "access/xlogdefs.h"
 #include "parser/parse_node.h"
 #include "storage/block.h"
 #include "storage/relfilelocator.h"
@@ -33,6 +34,10 @@ pg_noreturn extern void CheckpointerMain(const void *startup_data, size_t startu
 
 extern void ExecCheckpoint(ParseState *pstate, CheckPointStmt *stmt);
 extern void RequestCheckpoint(int flags);
+#ifdef USE_UMBRA
+extern void RequestRecoveryBufferWriteback(XLogRecPtr redo);
+extern void WaitForRecoveryBufferWriteback(void);
+#endif
 extern void CheckpointWriteDelay(int flags, double progress);
 
 extern bool ForwardSyncRequest(const FileTag *ftag, SyncRequestType type);

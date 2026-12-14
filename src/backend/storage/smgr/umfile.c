@@ -37,6 +37,7 @@
 #include "storage/relfilelocator.h"
 #include "storage/sync.h"
 #include "utils/hsearch.h"
+#include "utils/injection_point.h"
 #include "utils/memutils.h"
 #include "utils/wait_event.h"
 
@@ -1635,6 +1636,8 @@ umfilesyncfiletag(const FileTag *ftag, char *path)
 		return -1;
 
 	io_start = pgstat_prepare_io_time(track_io_timing);
+
+	INJECTION_POINT("umbra-checkpoint-file-sync", NULL);
 
 	/* Sync the file. */
 	result = FileSync(file, WAIT_EVENT_DATA_FILE_SYNC);

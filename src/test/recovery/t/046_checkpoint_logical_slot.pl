@@ -195,6 +195,11 @@ $checkpoint->query_until(
 checkpoint;
 ));
 
+# Umbra published the prior restartpoint while catching up. Send another
+# End after attaching the injection point so the same cleanup path runs.
+$primary->safe_psql('postgres', 'CHECKPOINT')
+  if check_pg_config('^#define USE_UMBRA 1$');
+
 # Wait until the checkpoint stops right before invalidating slots
 note('waiting for injection_point');
 $standby->wait_for_event('checkpointer',

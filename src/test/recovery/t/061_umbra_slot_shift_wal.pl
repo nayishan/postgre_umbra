@@ -109,6 +109,12 @@ is(-s $map_path, $block_size,
 is(read_active_slot($map_path, $block_size, $target_block), 0,
 	'initial selector is slot 0');
 
+# Keep an entry before all three shifts to exercise replay across checkpoints.
+my $control = $node->data_dir . '/global/pg_control';
+my $entry = $node->basedir . '/before_shifts.control';
+my $last_entry = $node->basedir . '/before_last_shift.control';
+copy($control, $entry) or BAIL_OUT("save recovery entry: $!");
+
 my @steps = (
 	[0, 1, 'one'],
 	[1, 2, 'two'],
@@ -118,6 +124,10 @@ my @steps = (
 for my $step_index (0 .. $#steps)
 {
 	my ($source_slot, $target_slot, $payload) = @{ $steps[$step_index] };
+	if ($step_index == $#steps)
+	{
+		copy($control, $last_entry) or BAIL_OUT("save last entry: $!");
+	}
 	my $label = "slot $source_slot to $target_slot";
 	my $start_lsn = $node->safe_psql(
 		'postgres', 'SELECT pg_current_wal_insert_lsn();');
@@ -148,15 +158,56 @@ FROM umbra_slot_shift_wal WHERE id = 1;]);
 	}
 }
 
-# The final shift is intentionally not checkpointed.  Recovery must publish
-# its selector target after materializing the preceding source slot.
+# Two checkpoint Starts between updates ensure the first writeback pass
+# finishes before the next shift. Slot 1 should already cover its source.
 $node->stop('immediate');
+copy($entry, $control) or BAIL_OUT("restore recovery entry: $!");
+$node->start;
+open(my $main, '<', $node->data_dir . "/$relpath") or BAIL_OUT("open MAIN: $!");
+binmode($main);
+my $offset = (3 * $target_block + 1) * $block_size;
+sysseek($main, $offset, SEEK_SET) == $offset or BAIL_OUT("seek MAIN: $!");
+sysread($main, my $source, $block_size) == $block_size
+  or BAIL_OUT("read source: $!");
+close($main);
+ok(index($source, 'one') >= 0 && index($source, 'two') < 0,
+	'recovery preserves the already materialized slot 1');
+is($node->safe_psql('postgres',
+		q[SELECT payload FROM umbra_slot_shift_wal WHERE id = 1;]),
+	'three', 'replay crosses three slot shifts');
+
+# Reuse the same entry with the physical images left by the first replay.
+$node->stop('immediate');
+copy($entry, $control) or BAIL_OUT("restore recovery entry again: $!");
 $node->start;
 is(read_active_slot($map_path, $block_size, $target_block), 0,
 	'crash redo persists the final selector target');
 is($node->safe_psql('postgres',
 		q[SELECT payload FROM umbra_slot_shift_wal WHERE id = 1;]),
 	'three', 'crash redo restores the final update through the target slot');
+
+# Slot 2 now covers the final delta. Remove only the target image so the
+# last shift must rebuild slot 0 even though its delta returns BLK_DONE.
+$node->stop('immediate');
+copy($last_entry, $control) or BAIL_OUT("restore last entry: $!");
+open($main, '+<', $node->data_dir . "/$relpath") or BAIL_OUT("open MAIN: $!");
+binmode($main);
+$offset = 3 * $target_block * $block_size;
+sysseek($main, $offset, SEEK_SET) == $offset or BAIL_OUT("seek target: $!");
+syswrite($main, "\0" x $block_size) == $block_size
+  or BAIL_OUT("clear target: $!");
+close($main) or BAIL_OUT("close MAIN: $!");
+$node->start;
+open($main, '<', $node->data_dir . "/$relpath") or BAIL_OUT("open MAIN: $!");
+binmode($main);
+sysseek($main, $offset, SEEK_SET) == $offset or BAIL_OUT("seek target: $!");
+sysread($main, my $target, $block_size) == $block_size
+  or BAIL_OUT("read target: $!");
+close($main);
+ok(index($target, 'three') >= 0, 'recovery writes slot 0 before the first query');
+is($node->safe_psql('postgres',
+		q[SELECT payload FROM umbra_slot_shift_wal WHERE id = 1;]),
+	'three', 'BLK_DONE still restores the missing physical target');
 $node->safe_psql('postgres', 'CHECKPOINT');
 $node->safe_psql('postgres',
 	q[UPDATE umbra_slot_shift_wal SET payload = 'four' WHERE id = 1;]);

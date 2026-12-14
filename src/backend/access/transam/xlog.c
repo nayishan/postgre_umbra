@@ -553,6 +553,9 @@ typedef struct XLogCtlData
 	XLogRecPtr	lastCheckPointRecPtr;
 	XLogRecPtr	lastCheckPointEndPtr;
 	CheckPoint	lastCheckPoint;
+#ifdef USE_UMBRA
+	bool		lastInvalidPageSnapshot;
+#endif
 
 	/*
 	 * lastFpwDisableRecPtr points to the start of the last replayed
@@ -730,6 +733,9 @@ static void InitControlFile(uint64 sysidentifier, uint32 data_checksum_version);
 static void WriteControlFile(void);
 static void ReadControlFile(void);
 static void UpdateControlFile(void);
+#ifdef USE_UMBRA
+static void RemoveObsoleteInvalidPages(XLogRecPtr redo, TimeLineID tli);
+#endif
 static char *str_time(pg_time_t tnow, char *buf, size_t bufsize);
 
 static int	get_sync_bit(int method);
@@ -4468,7 +4474,7 @@ ReadControlFile(void)
 						   PG_CONTROL_VERSION, PG_CONTROL_VERSION),
 				 errhint("This could be a problem of mismatched byte ordering.  It looks like you need to initdb.")));
 
-	if (ControlFile->pg_control_version != PG_CONTROL_VERSION)
+	if (!PG_CONTROL_VERSION_READABLE(ControlFile->pg_control_version))
 		ereport(FATAL,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("database files are incompatible with server"),
@@ -4488,6 +4494,16 @@ ReadControlFile(void)
 		ereport(FATAL,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("incorrect checksum in control file")));
+
+#ifdef USE_UMBRA
+	if (ControlFile->pg_control_version == PG_CONTROL_LEGACY_VERSION)
+	{
+		ControlFile->invalidPageSnapshot = 0;
+		ControlFile->pg_control_version = PG_CONTROL_VERSION;
+	}
+	else if (ControlFile->invalidPageSnapshot > 1)
+		elog(FATAL, "invalid Umbra snapshot flag in control file");
+#endif
 
 	/*
 	 * Do compatibility checking immediately.  If the database isn't
@@ -4646,6 +4662,21 @@ UpdateControlFile(void)
 {
 	update_controlfile(DataDir, ControlFile, true);
 }
+
+#ifdef USE_UMBRA
+static void
+RemoveObsoleteInvalidPages(XLogRecPtr redo, TimeLineID tli)
+{
+	bool		in_backup;
+
+	/* An earlier backup_label may still refer to this entry. */
+	WALInsertLockAcquireExclusive();
+	in_backup = XLogCtl->Insert.runningBackups > 0;
+	WALInsertLockRelease();
+	if (!in_backup)
+		XLogRemoveInvalidPagesFile(redo, tli);
+}
+#endif
 
 /*
  * Returns the unique system identifier from control file.
@@ -5608,6 +5639,9 @@ BootStrapXLOG(uint32 data_checksum_version)
 	ControlFile->time = checkPoint.time;
 	ControlFile->checkPoint = checkPoint.redo;
 	ControlFile->checkPointCopy = checkPoint;
+#ifdef USE_UMBRA
+	ControlFile->invalidPageSnapshot = 0;
+#endif
 
 	/* some additional ControlFile fields are set in WriteControlFile() */
 	WriteControlFile();
@@ -6651,9 +6685,8 @@ StartupXLOG(void)
 	 * consequence.  SharedRecoveryState, that controls if backends can write
 	 * WAL, is updated while holding ControlFileLock to prevent other backends
 	 * to look at an inconsistent state of the control file in shared memory.
-	 * There is still a small window during which backends can write WAL and
-	 * the control file is still referring to a system not in DB_IN_PRODUCTION
-	 * state while looking at the on-disk control file.
+	 * Umbra keeps the shared gate closed through the durable update so that
+	 * the first normal slot shift cannot precede the new recovery baseline.
 	 *
 	 * Also, we use info_lck to update SharedRecoveryState to ensure that
 	 * there are no race conditions concerning visibility of other recent
@@ -6664,10 +6697,17 @@ StartupXLOG(void)
 
 	SpinLockAcquire(&XLogCtl->info_lck);
 	ControlFile->data_checksum_version = XLogCtl->data_checksum_version;
+#ifndef USE_UMBRA
 	XLogCtl->SharedRecoveryState = RECOVERY_STATE_DONE;
+#endif
 	SpinLockRelease(&XLogCtl->info_lck);
 
 	UpdateControlFile();
+#ifdef USE_UMBRA
+	SpinLockAcquire(&XLogCtl->info_lck);
+	XLogCtl->SharedRecoveryState = RECOVERY_STATE_DONE;
+	SpinLockRelease(&XLogCtl->info_lck);
+#endif
 	LWLockRelease(ControlFileLock);
 
 	/*
@@ -6782,57 +6822,48 @@ ReachedEndOfBackup(XLogRecPtr EndRecPtr, TimeLineID tli)
 }
 
 /*
- * Perform whatever XLOG actions are necessary at end of REDO.
- *
- * The goal here is to make sure that we'll be able to recover properly if
- * we crash again. If we choose to write a checkpoint, we'll write a shutdown
- * checkpoint rather than an on-line one. This is not particularly critical,
- * but since we may be assigning a new TLI, using a shutdown checkpoint allows
- * us to have the rule that TLI only changes in shutdown checkpoints, which
- * allows some extra error checking in xlog_redo.
+ * Return true only when promotion still needs an asynchronous checkpoint.
+ * On a timeline switch, preserve the new timeline in WAL and pg_control
+ * before Umbra begins the potentially lengthy final writeback.
  */
 static bool
 PerformRecoveryXLogAction(void)
 {
-	bool		promoted = false;
+#ifdef USE_UMBRA
+	XLogRecPtr	first;
+	bool		published;
+
+	if (XLogCtl->InsertTimeLineID != XLogCtl->PrevTimeLineID)
+		CreateEndOfRecoveryRecord();
+	first = GetXLogInsertRecPtr();
+#else
+	/* Ordinary promotion can defer the checkpoint until after startup. */
+	if (ArchiveRecoveryRequested && IsUnderPostmaster && PromoteIsTriggered())
+	{
+		CreateEndOfRecoveryRecord();
+		return true;
+	}
+#endif
 
 	/*
-	 * Perform a checkpoint to update all our recovery activity to disk.
-	 *
-	 * Note that we write a shutdown checkpoint rather than an on-line one.
-	 * This is not particularly critical, but since we may be assigning a new
-	 * TLI, using a shutdown checkpoint allows us to have the rule that TLI
-	 * only changes in shutdown checkpoints, which allows some extra error
-	 * checking in xlog_redo.
-	 *
-	 * In promotion, only create a lightweight end-of-recovery record instead
-	 * of a full checkpoint. A checkpoint is requested later, after we're
-	 * fully out of recovery mode and already accepting queries.
+	 * A primary Start without an End is not a restartpoint. The local
+	 * shutdown-style checkpoint flushes the remaining physical versions.
 	 */
-	if (ArchiveRecoveryRequested && IsUnderPostmaster &&
-		PromoteIsTriggered())
-	{
-		promoted = true;
+	RequestCheckpoint(CHECKPOINT_END_OF_RECOVERY | CHECKPOINT_FAST |
+					  CHECKPOINT_WAIT);
+#ifdef USE_UMBRA
+	LWLockAcquire(ControlFileLock, LW_SHARED);
+	published = ControlFile->checkPoint >= first &&
+		ControlFile->checkPointCopy.redo == ControlFile->checkPoint &&
+		ControlFile->checkPointCopy.ThisTimeLineID == XLogCtl->InsertTimeLineID &&
+		!ControlFile->invalidPageSnapshot;
+	LWLockRelease(ControlFileLock);
+	if (!published)
+		elog(PANIC, "Umbra end-of-recovery checkpoint was not published");
 
-		/*
-		 * Insert a special WAL record to mark the end of recovery, since we
-		 * aren't doing a checkpoint. That means that the checkpointer process
-		 * may likely be in the middle of a time-smoothed restartpoint and
-		 * could continue to be for minutes after this.  That sounds strange,
-		 * but the effect is roughly the same and it would be stranger to try
-		 * to come out of the restartpoint and then checkpoint. We request a
-		 * checkpoint later anyway, just for safety.
-		 */
-		CreateEndOfRecoveryRecord();
-	}
-	else
-	{
-		RequestCheckpoint(CHECKPOINT_END_OF_RECOVERY |
-						  CHECKPOINT_FAST |
-						  CHECKPOINT_WAIT);
-	}
-
-	return promoted;
+	XLogDiscardInvalidPageCandidate();
+#endif
+	return false;
 }
 
 /*
@@ -7369,6 +7400,59 @@ update_checkpoint_display(int flags, bool restartpoint, bool reset)
 }
 
 
+static bool CreateCheckPointInternal(int flags);
+static bool CreateRestartPointInternal(int flags);
+
+#ifdef USE_UMBRA
+/*
+ * Failure leaves physical write obligations in an indeterminate state.
+ * Cover shutdown and standalone calls as well as checkpointer requests.
+ * An idle or superseded request returns false normally.
+ */
+static bool
+RunUmbraCheckpoint(bool (*perform) (int), int flags)
+{
+	MemoryContext oldcontext = CurrentMemoryContext;
+	bool		done;
+
+	PG_TRY();
+	{
+		done = perform(flags);
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+
+		MemoryContextSwitchTo(oldcontext);
+		edata = CopyErrorData();
+		FlushErrorState();
+		elog(PANIC, "Umbra checkpoint failed: %s", edata->message);
+	}
+	PG_END_TRY();
+	return done;
+}
+#endif
+
+bool
+CreateCheckPoint(int flags)
+{
+#ifdef USE_UMBRA
+	return RunUmbraCheckpoint(CreateCheckPointInternal, flags);
+#else
+	return CreateCheckPointInternal(flags);
+#endif
+}
+
+bool
+CreateRestartPoint(int flags)
+{
+#ifdef USE_UMBRA
+	return RunUmbraCheckpoint(CreateRestartPointInternal, flags);
+#else
+	return CreateRestartPointInternal(flags);
+#endif
+}
+
 /*
  * Perform a checkpoint --- either during shutdown, or on-the-fly
  *
@@ -7406,8 +7490,8 @@ update_checkpoint_display(int flags, bool restartpoint, bool reset)
  * Returns true if a new checkpoint was performed, or false if it was skipped
  * because the system was idle.
  */
-bool
-CreateCheckPoint(int flags)
+static bool
+CreateCheckPointInternal(int flags)
 {
 	bool		shutdown;
 	CheckPoint	checkPoint;
@@ -7416,6 +7500,9 @@ CreateCheckPoint(int flags)
 	XLogCtlInsert *Insert = &XLogCtl->Insert;
 	uint32		freespace;
 	XLogRecPtr	PriorRedoPtr;
+#ifdef USE_UMBRA
+	TimeLineID	oldSnapshotTLI = 0;
+#endif
 	XLogRecPtr	last_important_lsn;
 	VirtualTransactionId *vxids;
 	int			nvxids;
@@ -7518,10 +7605,12 @@ CreateCheckPoint(int flags)
 		oldXLogAllowed = LocalSetXLogInsertAllowed();
 
 	checkPoint.ThisTimeLineID = XLogCtl->InsertTimeLineID;
+	/* Umbra has already switched timelines in XLOG_END_OF_RECOVERY. */
+	checkPoint.PrevTimeLineID = checkPoint.ThisTimeLineID;
+#ifndef USE_UMBRA
 	if (flags & CHECKPOINT_END_OF_RECOVERY)
 		checkPoint.PrevTimeLineID = XLogCtl->PrevTimeLineID;
-	else
-		checkPoint.PrevTimeLineID = checkPoint.ThisTimeLineID;
+#endif
 
 	/*
 	 * We must block concurrent insertions while examining insert state.
@@ -7732,6 +7821,10 @@ CreateCheckPoint(int flags)
 	pfree(vxids);
 
 	CheckPointGuts(checkPoint.redo, flags);
+#ifdef USE_UMBRA
+	if (flags & CHECKPOINT_END_OF_RECOVERY)
+		INJECTION_POINT("umbra-end-of-recovery-after-sync", NULL);
+#endif
 
 	vxids = GetVirtualXIDsDelayingChkpt(&nvxids, DELAY_CHKPT_COMPLETE);
 	if (nvxids > 0)
@@ -7807,8 +7900,15 @@ CreateCheckPoint(int flags)
 	LWLockAcquire(ControlFileLock, LW_EXCLUSIVE);
 	if (shutdown)
 		ControlFile->state = DB_SHUTDOWNED;
+#ifdef USE_UMBRA
+	if (ControlFile->invalidPageSnapshot)
+		oldSnapshotTLI = ControlFile->checkPointCopy.ThisTimeLineID;
+#endif
 	ControlFile->checkPoint = ProcLastRecPtr;
 	ControlFile->checkPointCopy = checkPoint;
+#ifdef USE_UMBRA
+	ControlFile->invalidPageSnapshot = 0;
+#endif
 	/* crash recovery should always recover to the end of WAL */
 	ControlFile->minRecoveryPoint = InvalidXLogRecPtr;
 	ControlFile->minRecoveryPointTLI = 0;
@@ -7828,6 +7928,11 @@ CreateCheckPoint(int flags)
 	 * have trouble while fooling with old log segments.
 	 */
 	END_CRIT_SECTION();
+
+#ifdef USE_UMBRA
+	if (oldSnapshotTLI != 0)
+		RemoveObsoleteInvalidPages(PriorRedoPtr, oldSnapshotTLI);
+#endif
 
 	/*
 	 * WAL summaries end when the next XLOG_CHECKPOINT_REDO or
@@ -7916,12 +8021,8 @@ CreateCheckPoint(int flags)
 }
 
 /*
- * Mark the end of recovery in WAL though without running a full checkpoint.
- * We can expect that a restartpoint is likely to be in progress as we
- * do this, though we are unwilling to wait for it to complete.
- *
- * CreateRestartPoint() allows for the case where recovery may end before
- * the restartpoint completes so there is no concern of concurrent behaviour.
+ * Mark the timeline switch independently of checkpoint publication.
+ * Umbra still requires a full checkpoint before normal slot rotation.
  */
 static void
 CreateEndOfRecoveryRecord(void)
@@ -8094,27 +8195,12 @@ CheckPointGuts(XLogRecPtr checkPointRedo, int flags)
 	 * it must not take over ordinary buffer writeback or reverse this order.
 	 */
 #ifdef USE_UMBRA
-	PG_TRY();
-	{
-		/* The shift epoch is visible before checkpoint buffer selection. */
-		INJECTION_POINT("umbra-checkpoint-after-shift-epoch", NULL);
-
-		/* Capture the selected MAIN buffers before their writeback begins. */
-		CheckPointBuffersPrepare(flags);
-		INJECTION_POINT("umbra-checkpoint-after-buffer-selection", NULL);
-		CheckPointBuffers(flags);
-		smgrcheckpoint();
-	}
-	PG_CATCH();
-	{
-		CheckPointBuffersAbort();
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
-#else
+	INJECTION_POINT("umbra-checkpoint-after-shift-epoch", NULL);
+	CheckPointBuffersPrepare(flags);
+	INJECTION_POINT("umbra-checkpoint-after-buffer-selection", NULL);
+#endif
 	CheckPointBuffers(flags);
 	smgrcheckpoint();
-#endif
 
 	/* Perform all queued up fsyncs */
 	TRACE_POSTGRESQL_BUFFER_CHECKPOINT_SYNC_START();
@@ -8126,6 +8212,23 @@ CheckPointGuts(XLogRecPtr checkPointRedo, int flags)
 	/* We deliberately delay 2PC checkpointing as long as possible */
 	CheckPointTwoPhase(checkPointRedo);
 }
+
+#ifdef USE_UMBRA
+static bool
+RecoveryEntryMatches(const CheckPoint *checkpoint, XLogRecPtr endRecord,
+					 bool checkSnapshot, bool snapshotRequired)
+{
+	bool		matches;
+
+	LWLockAcquire(ControlFileLock, LW_SHARED);
+	matches = ControlFile->checkPoint == endRecord &&
+		ControlFile->checkPointCopy.redo == checkpoint->redo &&
+		ControlFile->checkPointCopy.ThisTimeLineID == checkpoint->ThisTimeLineID &&
+		(!checkSnapshot || ControlFile->invalidPageSnapshot == snapshotRequired);
+	LWLockRelease(ControlFileLock);
+	return matches;
+}
+#endif
 
 /*
  * Save a checkpoint for recovery restart if appropriate
@@ -8140,20 +8243,46 @@ CheckPointGuts(XLogRecPtr checkPointRedo, int flags)
 static void
 RecoveryRestartPoint(const CheckPoint *checkPoint, XLogReaderState *record)
 {
+#ifdef USE_UMBRA
+	bool		online = (XLogRecGetInfo(record) & ~XLR_INFO_MASK) == XLOG_CHECKPOINT_ONLINE;
+	bool		required = false;
+	bool		matched = online &&
+		XLogInvalidPageSnapshotMatches(checkPoint->redo,
+									   checkPoint->ThisTimeLineID, &required);
+
 	/*
-	 * Also refrain from creating a restartpoint if we have seen any
-	 * references to non-existent pages. Restarting recovery from the
-	 * restartpoint would not see the references, so we would lose the
-	 * cross-check that the pages belonged to a relation that was dropped
-	 * later.
+	 * Only the previously published entry may lack a Start. Shutdown
+	 * records have no separate Start and retain their own handling.
 	 */
-	if (XLogHaveInvalidPages())
+	if (online && !matched &&
+		!RecoveryEntryMatches(checkPoint, record->ReadRecPtr, false, false))
+		elog(PANIC, "Umbra checkpoint end has no matching start at %X/%08X",
+			 LSN_FORMAT_ARGS(checkPoint->redo));
+#endif
+
+	/* Only a matching Start can reconstruct unresolved references. */
+	if (XLogHaveInvalidPages()
+#ifdef USE_UMBRA
+		&& !matched
+#endif
+		)
 	{
 		elog(DEBUG2,
 			 "could not record restart point at %X/%08X because there are unresolved references to invalid pages",
 			 LSN_FORMAT_ARGS(checkPoint->redo));
 		return;
 	}
+
+#ifdef USE_UMBRA
+	if (online)
+	{
+		if (!matched)
+			return;
+
+		/* Close the Start pass before exposing the candidate to timed requests. */
+		WaitForRecoveryBufferWriteback();
+	}
+#endif
 
 	/*
 	 * Copy the checkpoint record to shared memory, so that checkpointer can
@@ -8163,7 +8292,29 @@ RecoveryRestartPoint(const CheckPoint *checkPoint, XLogReaderState *record)
 	XLogCtl->lastCheckPointRecPtr = record->ReadRecPtr;
 	XLogCtl->lastCheckPointEndPtr = record->EndRecPtr;
 	XLogCtl->lastCheckPoint = *checkPoint;
+#ifdef USE_UMBRA
+	XLogCtl->lastInvalidPageSnapshot = required;
+#endif
 	SpinLockRelease(&XLogCtl->info_lck);
+#ifdef USE_UMBRA
+
+	if (matched)
+	{
+		/*
+		 * A concurrent restartpoint can service the same candidate. A
+		 * completed request alone does not prove which entry was saved.
+		 */
+		if (IsUnderPostmaster)
+			RequestCheckpoint(CHECKPOINT_WAIT | CHECKPOINT_FAST);
+		else
+			(void) CreateRestartPoint(CHECKPOINT_FAST);
+
+		if (!RecoveryEntryMatches(checkPoint, record->ReadRecPtr, true, required) ||
+			GetRedoRecPtr() != checkPoint->redo)
+			elog(PANIC, "Umbra restartpoint did not publish checkpoint at %X/%08X",
+				 LSN_FORMAT_ARGS(checkPoint->redo));
+	}
+#endif
 }
 
 /*
@@ -8177,13 +8328,19 @@ RecoveryRestartPoint(const CheckPoint *checkPoint, XLogReaderState *record)
  * a restartpoint if we have replayed a safe checkpoint record since last
  * restartpoint.
  */
-bool
-CreateRestartPoint(int flags)
+static bool
+CreateRestartPointInternal(int flags)
 {
 	XLogRecPtr	lastCheckPointRecPtr;
 	XLogRecPtr	lastCheckPointEndPtr;
 	CheckPoint	lastCheckPoint;
+#ifdef USE_UMBRA
+	bool		lastInvalidPageSnapshot;
+#endif
 	XLogRecPtr	PriorRedoPtr;
+#ifdef USE_UMBRA
+	TimeLineID	oldSnapshotTLI = 0;
+#endif
 	XLogRecPtr	receivePtr;
 	XLogRecPtr	replayPtr;
 	TimeLineID	replayTLI;
@@ -8199,6 +8356,9 @@ CreateRestartPoint(int flags)
 	lastCheckPointRecPtr = XLogCtl->lastCheckPointRecPtr;
 	lastCheckPointEndPtr = XLogCtl->lastCheckPointEndPtr;
 	lastCheckPoint = XLogCtl->lastCheckPoint;
+#ifdef USE_UMBRA
+	lastInvalidPageSnapshot = XLogCtl->lastInvalidPageSnapshot;
+#endif
 	SpinLockRelease(&XLogCtl->info_lck);
 
 	/*
@@ -8244,6 +8404,10 @@ CreateRestartPoint(int flags)
 		return false;
 	}
 
+#ifdef USE_UMBRA
+	/* Selection needs an epoch, but the old redo boundary is still live. */
+	CheckPointBuffersShiftEpochBegin();
+#else
 	/*
 	 * Update the shared RedoRecPtr so that the startup process can calculate
 	 * the number of segments replayed since last restartpoint, and request a
@@ -8258,10 +8422,8 @@ CreateRestartPoint(int flags)
 	SpinLockAcquire(&XLogCtl->info_lck);
 	XLogCtl->RedoRecPtr = lastCheckPoint.redo;
 	SpinLockRelease(&XLogCtl->info_lck);
-#ifdef USE_UMBRA
-	CheckPointBuffersShiftEpochBegin();
-#endif
 	WALInsertLockRelease();
+#endif
 
 	/*
 	 * Prepare to accumulate statistics.
@@ -8280,6 +8442,10 @@ CreateRestartPoint(int flags)
 	update_checkpoint_display(flags, true, false);
 
 	CheckPointGuts(lastCheckPoint.redo, flags);
+#ifdef USE_UMBRA
+	if (lastInvalidPageSnapshot)
+		XLogPersistInvalidPages(lastCheckPoint.redo, lastCheckPoint.ThisTimeLineID);
+#endif
 
 	/*
 	 * This location needs to be after CheckPointGuts() to ensure that some
@@ -8307,8 +8473,15 @@ CreateRestartPoint(int flags)
 		 * does not show DB_IN_ARCHIVE_RECOVERY to match with the set of WAL
 		 * segments recycled below.
 		 */
+#ifdef USE_UMBRA
+		if (ControlFile->invalidPageSnapshot)
+			oldSnapshotTLI = ControlFile->checkPointCopy.ThisTimeLineID;
+#endif
 		ControlFile->checkPoint = lastCheckPointRecPtr;
 		ControlFile->checkPointCopy = lastCheckPoint;
+#ifdef USE_UMBRA
+		ControlFile->invalidPageSnapshot = lastInvalidPageSnapshot;
+#endif
 
 		/*
 		 * Ensure minRecoveryPoint is past the checkpoint record and update it
@@ -8343,7 +8516,31 @@ CreateRestartPoint(int flags)
 
 		UpdateControlFile();
 	}
+#ifdef USE_UMBRA
+	else
+	{
+		LWLockRelease(ControlFileLock);
+		return false;
+	}
+#endif
 	LWLockRelease(ControlFileLock);
+
+#ifdef USE_UMBRA
+	/*
+	 * Only a durable control file permits the next slot rotation. Startup
+	 * waits for checkpointer completion before replaying another record.
+	 */
+	INJECTION_POINT("umbra-restartpoint-before-release", NULL);
+	WALInsertLockAcquireExclusive();
+	RedoRecPtr = XLogCtl->Insert.RedoRecPtr = lastCheckPoint.redo;
+	SpinLockAcquire(&XLogCtl->info_lck);
+	XLogCtl->RedoRecPtr = lastCheckPoint.redo;
+	SpinLockRelease(&XLogCtl->info_lck);
+	WALInsertLockRelease();
+
+	if (oldSnapshotTLI != 0)
+		RemoveObsoleteInvalidPages(PriorRedoPtr, oldSnapshotTLI);
+#endif
 
 	/*
 	 * Update the average distance between checkpoints/restartpoints if the
@@ -8412,7 +8609,12 @@ CreateRestartPoint(int flags)
 	 * in subtrans.c).  When hot standby is disabled, though, we mustn't do
 	 * this because StartupSUBTRANS hasn't been called yet.
 	 */
+#ifdef USE_UMBRA
+	/* A snapshot-backed restartpoint can precede ProcArray initialization. */
+	if (HotStandbyActive())
+#else
 	if (EnableHotStandby)
+#endif
 		TruncateSUBTRANS(GetOldestTransactionIdConsideredRunning());
 
 	/* Real work is done; log and update stats. */
@@ -9725,6 +9927,9 @@ do_pg_backup_start(const char *backupidstr, bool fast, List **tablespaces,
 			state->checkpointloc = ControlFile->checkPoint;
 			state->startpoint = ControlFile->checkPointCopy.redo;
 			state->starttli = ControlFile->checkPointCopy.ThisTimeLineID;
+#ifdef USE_UMBRA
+			state->invalidPageSnapshot = ControlFile->invalidPageSnapshot;
+#endif
 			checkpointfpw = ControlFile->checkPointCopy.fullPageWrites;
 			LWLockRelease(ControlFileLock);
 

@@ -239,6 +239,10 @@ CHECKPOINT;
 \echo checkpoint_done_queued
 ));
 	$node->wait_for_event('checkpointer', 'umbra-checkpoint-after-buffer-selection');
+	# Advance PageLSN again before the queued write.  Both updates must
+	# retain the original source obligation and leave the target dirty.
+	$node->safe_psql('postgres', q[
+UPDATE umbra_checkpoint_source_slot SET payload = 'queued-first' WHERE id = 1]);
 	my $queued_marker = 'queued-source-marker';
 	$node->safe_psql('postgres', qq[
 UPDATE umbra_checkpoint_source_slot SET payload = '$queued_marker' WHERE id = 1]);
@@ -247,6 +251,8 @@ UPDATE umbra_checkpoint_source_slot SET payload = '$queued_marker' WHERE id = 1]
 	$checkpoint->query_until(qr/checkpoint_done_queued/, '');
 	$node->safe_psql('postgres',
 		q[SELECT injection_points_detach('umbra-checkpoint-after-buffer-selection')]);
+	is(read_active_slot($map_path, $block_size, $target_block),
+		($old_slot + 1) % 3, 'second modification keeps the same target');
 	ok(index(read_physical_block($main_path, $block_size,
 			source_slot_block($target_block, $old_slot)), $queued_marker) >= 0,
 		'checkpoint writes the source queued before remap');

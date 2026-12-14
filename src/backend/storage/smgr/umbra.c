@@ -19,6 +19,7 @@
 
 #include <limits.h>
 
+#include "access/xlog.h"
 #include "access/xlogutils.h"
 #include "miscadmin.h"
 #include "storage/aio.h"
@@ -166,7 +167,8 @@ UmChooseSlotShift(SMgrRelation reln, ForkNumber forknum,
 
 	Assert(shift != NULL);
 	MemSet(shift, 0, sizeof(*shift));
-	if (reln == NULL || InRecovery ||
+	/* Startup clears InRecovery before the local checkpoint is durable. */
+	if (reln == NULL || InRecovery || RecoveryInProgress() ||
 		IsBootstrapProcessingMode() || IsInitProcessingMode() ||
 		!UmbraActiveSlotIsValid(cached_active_slot) ||
 		!um_uses_selector_slots(reln, forknum))

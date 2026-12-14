@@ -396,6 +396,7 @@ typedef struct UmbraBufferWritebackState
 	XLogRecPtr	writeback_lsn;
 	bool		active_materialized;
 	bool		source_pending;
+	uint8		source_slot;	/* fixed at shift, valid while source_pending */
 } UmbraBufferWritebackState;
 #endif
 

@@ -50,6 +50,7 @@
 #include "postmaster/auxprocess.h"
 #include "postmaster/bgwriter.h"
 #include "postmaster/interrupt.h"
+#include "postmaster/startup.h"
 #include "replication/syncrep.h"
 #include "storage/aio_subsys.h"
 #include "storage/bufmgr.h"
@@ -66,6 +67,7 @@
 #include "storage/subsystems.h"
 #include "utils/acl.h"
 #include "utils/guc.h"
+#include "utils/injection_point.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
 #include "utils/wait_event.h"
@@ -130,6 +132,13 @@ typedef struct
 	ConditionVariable start_cv; /* signaled when ckpt_started advances */
 	ConditionVariable done_cv;	/* signaled when ckpt_done advances */
 
+#ifdef USE_UMBRA
+	/* Single producer (startup), serialized with restartpoints by this process. */
+	XLogRecPtr	recovery_redo;	/* invalid when idle, protected by ckpt_lck */
+	bool		recovery_selected;
+	ConditionVariable recovery_cv;
+#endif
+
 	int			num_requests;	/* current # of requests */
 	int			max_requests;	/* allocated array size */
 
@@ -187,6 +196,9 @@ static pg_time_t last_xlog_switch_time;
 static void ProcessCheckpointerInterrupts(void);
 static void CheckArchiveTimeout(void);
 static bool IsCheckpointOnSchedule(double progress);
+#ifdef USE_UMBRA
+static void RecoveryBufferWriteback(void);
+#endif
 static bool FastCheckpointRequested(void);
 static bool CompactCheckpointerRequestQueue(void);
 static void UpdateSharedMemoryConfig(void);
@@ -393,6 +405,10 @@ CheckpointerMain(const void *startup_data, size_t startup_data_len)
 		if (ShutdownXLOGPending || ShutdownRequestPending)
 			break;
 
+#ifdef USE_UMBRA
+		RecoveryBufferWriteback();
+#endif
+
 		/*
 		 * Detect a pending checkpoint request by checking whether the flags
 		 * word in shared memory is nonzero.  We shouldn't need to acquire the
@@ -591,6 +607,17 @@ CheckpointerMain(const void *startup_data, size_t startup_data_len)
 		if (((volatile CheckpointerShmemStruct *) CheckpointerShmem)->ckpt_flags)
 			continue;
 
+#ifdef USE_UMBRA
+		/* A paced restartpoint may have reset the request's latch. */
+		SpinLockAcquire(&CheckpointerShmem->ckpt_lck);
+		if (XLogRecPtrIsValid(CheckpointerShmem->recovery_redo))
+		{
+			SpinLockRelease(&CheckpointerShmem->ckpt_lck);
+			continue;
+		}
+		SpinLockRelease(&CheckpointerShmem->ckpt_lck);
+#endif
+
 		/*
 		 * Sleep until we are signaled or it's time for another checkpoint or
 		 * xlog file switch.
@@ -781,6 +808,11 @@ FastCheckpointRequested(void)
 	 * We don't need to acquire the ckpt_lck in this case because we're only
 	 * looking at a single flag bit.
 	 */
+#ifdef USE_UMBRA
+	/* Do not pace a restartpoint while startup is waiting for selection. */
+	if (XLogRecPtrIsValid(cps->recovery_redo))
+		return true;
+#endif
 	if (cps->ckpt_flags & CHECKPOINT_FAST)
 		return true;
 	return false;
@@ -997,7 +1029,121 @@ CheckpointerShmemInit(void *arg)
 	CheckpointerShmem->head = CheckpointerShmem->tail = 0;
 	ConditionVariableInit(&CheckpointerShmem->start_cv);
 	ConditionVariableInit(&CheckpointerShmem->done_cv);
+#ifdef USE_UMBRA
+	CheckpointerShmem->recovery_redo = InvalidXLogRecPtr;
+	ConditionVariableInit(&CheckpointerShmem->recovery_cv);
+#endif
 }
+
+#ifdef USE_UMBRA
+/*
+ * The selection acknowledgement cannot share ckpt_started: an unrelated
+ * timed restartpoint could satisfy that wait.  Only startup submits work,
+ * and it drains the preceding request before reusing the slot.
+ */
+static void
+WaitForRecoveryBuffers(bool selection_only)
+{
+	CheckpointerShmemStruct *cps = CheckpointerShmem;
+
+	ConditionVariablePrepareToSleep(&cps->recovery_cv);
+	for (;;)
+	{
+		bool		ready;
+
+		SpinLockAcquire(&cps->ckpt_lck);
+		ready = !XLogRecPtrIsValid(cps->recovery_redo) ||
+			(selection_only && cps->recovery_selected);
+		SpinLockRelease(&cps->ckpt_lck);
+		if (ready)
+			break;
+		ConditionVariableTimedSleep(&cps->recovery_cv, 100,
+									selection_only ? WAIT_EVENT_CHECKPOINT_START :
+									WAIT_EVENT_CHECKPOINT_DONE);
+		ProcessStartupProcInterrupts();
+	}
+	ConditionVariableCancelSleep();
+}
+
+void
+WaitForRecoveryBufferWriteback(void)
+{
+	if (IsUnderPostmaster)
+		WaitForRecoveryBuffers(false);
+}
+
+void
+RequestRecoveryBufferWriteback(XLogRecPtr redo)
+{
+	CheckpointerShmemStruct *cps = CheckpointerShmem;
+	ProcNumber	checkpointer;
+
+	/* Standalone recovery relies on the end-of-recovery checkpoint. */
+	if (!IsUnderPostmaster)
+		return;
+
+	WaitForRecoveryBuffers(false);
+	SpinLockAcquire(&cps->ckpt_lck);
+	cps->recovery_redo = redo;
+	cps->recovery_selected = false;
+	SpinLockRelease(&cps->ckpt_lck);
+
+	/* A not-yet-started checkpointer will see the request on entry. */
+	checkpointer = ProcGlobal->checkpointerProc;
+	if (checkpointer != INVALID_PROC_NUMBER)
+		SetLatch(&GetPGProcByNumber(checkpointer)->procLatch);
+	WaitForRecoveryBuffers(true);
+}
+
+/*
+ * Run only the data-page pass.  Do not advance RedoRecPtr, publish MAP,
+ * consume checkpoint requests or authorize release of a physical version.
+ */
+static void
+RecoveryBufferWriteback(void)
+{
+	CheckpointerShmemStruct *cps = CheckpointerShmem;
+	XLogRecPtr	redo;
+
+	SpinLockAcquire(&cps->ckpt_lck);
+	redo = cps->recovery_redo;
+	SpinLockRelease(&cps->ckpt_lck);
+	if (!XLogRecPtrIsValid(redo))
+		return;
+
+	PG_TRY();
+	{
+		CheckPointBuffersShiftEpochBegin();
+		CheckPointBuffersPrepare(CHECKPOINT_FAST);
+		SpinLockAcquire(&cps->ckpt_lck);
+		cps->recovery_selected = true;
+		SpinLockRelease(&cps->ckpt_lck);
+		ConditionVariableBroadcast(&cps->recovery_cv);
+
+		elog(DEBUG1, "Umbra recovery buffer selection at %X/%08X",
+			 LSN_FORMAT_ARGS(redo));
+		INJECTION_POINT("umbra-recovery-after-buffer-selection", NULL);
+		CheckPointBuffers(CHECKPOINT_FAST);
+		smgrdestroyall();
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+
+		MemoryContextSwitchTo(TopMemoryContext);
+		edata = CopyErrorData();
+
+		elog(PANIC, "Umbra recovery writeback failed at %X/%08X: %s",
+			 LSN_FORMAT_ARGS(redo), edata->message);
+	}
+	PG_END_TRY();
+
+	SpinLockAcquire(&cps->ckpt_lck);
+	cps->recovery_redo = InvalidXLogRecPtr;
+	SpinLockRelease(&cps->ckpt_lck);
+	ConditionVariableBroadcast(&cps->recovery_cv);
+}
+#endif
 
 /*
  * ExecCheckpoint

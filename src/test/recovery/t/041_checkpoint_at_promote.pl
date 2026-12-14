@@ -43,6 +43,7 @@ if (!$node_primary->check_extension('injection_points'))
 	plan skip_all => 'Extension injection_points not installed';
 }
 
+my $umbra = check_pg_config('^#define USE_UMBRA 1$');
 my $backup_name = 'my_backup';
 $node_primary->backup($backup_name);
 
@@ -84,6 +85,10 @@ $node_primary->safe_psql('postgres', 'INSERT INTO prim_tab VALUES (1);');
 $node_primary->safe_psql('postgres', 'SELECT pg_switch_wal();');
 $node_primary->wait_for_replay_catchup($node_standby);
 
+# Umbra has already published the earlier checkpoint during replay.
+# Drive the next restartpoint with a fresh primary checkpoint End.
+$node_primary->safe_psql('postgres', 'CHECKPOINT') if $umbra;
+
 # Wait until the checkpointer is in the middle of the restart point
 # processing.
 $node_standby->wait_for_event('checkpointer', 'create-restart-point');
@@ -96,7 +101,19 @@ ok( $node_standby->log_contains(
 
 # Trigger promotion during the restart point.
 $node_primary->stop;
-$node_standby->promote;
+if ($umbra)
+{
+	# End blocks startup until publication. Issue the promotion now and
+	# verify that it cannot finish while the restartpoint is suspended.
+	is($node_standby->safe_psql('postgres', 'SELECT pg_promote(false)'),
+		't', 'promotion requested during the End barrier');
+	is($node_standby->safe_psql('postgres', 'SELECT pg_is_in_recovery()'),
+		't', 'promotion is still behind the End barrier');
+}
+else
+{
+	$node_standby->promote;
+}
 
 # Update the start position before waking up the checkpointer!
 $logstart = -s $node_standby->logfile;
@@ -118,6 +135,12 @@ foreach my $i (0 .. 10 * $PostgreSQL::Test::Utils::timeout_default)
 	usleep(100_000);
 }
 is($checkpoint_complete, 1, 'restart point has completed');
+if ($umbra)
+{
+	ok($node_standby->poll_query_until('postgres',
+			'SELECT NOT pg_is_in_recovery()'),
+		'promotion completes after the End barrier');
+}
 
 # Kill with SIGKILL, forcing all the backends to restart.
 my $psql_timeout = IPC::Run::timer(3600);
