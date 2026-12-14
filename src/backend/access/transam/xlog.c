@@ -8186,11 +8186,11 @@ CheckPointGuts(XLogRecPtr checkPointRedo, int flags, bool write_buffers)
 
 	/*
 	 * A primary checkpoint and end-of-recovery checkpoint select and write
-	 * their data buffers here.  A postmaster restartpoint has already completed
+	 * their data buffers here.  An online restartpoint has already completed
 	 * the recovery-start buffer pass; its End persists that pass and the other
-	 * checkpoint state without selecting buffers a second time.  Standalone
-	 * recovery has no checkpointer, so it performs the buffer pass synchronously
-	 * when processing Start.
+	 * checkpoint state without selecting buffers a second time.  A shutdown
+	 * checkpoint has no separate Start, so its restartpoint does a full buffer
+	 * pass here.
 	 *
 	 * For paths that write buffers, a private smgr callback may flush metadata
 	 * that identifies or makes a set of data pages reachable.  Preserve the
@@ -8251,15 +8251,37 @@ static void
 RecoveryRestartPoint(const CheckPoint *checkPoint, XLogReaderState *record)
 {
 #ifdef USE_UMBRA
-	bool		online = (XLogRecGetInfo(record) & ~XLR_INFO_MASK) == XLOG_CHECKPOINT_ONLINE;
+	bool		online = (XLogRecGetInfo(record) & ~XLR_INFO_MASK) ==
+		XLOG_CHECKPOINT_ONLINE;
+	bool		shutdown = (XLogRecGetInfo(record) & ~XLR_INFO_MASK) ==
+		XLOG_CHECKPOINT_SHUTDOWN;
 	bool		required = false;
-	bool		matched = online &&
-		XLogInvalidPageSnapshotMatches(checkPoint->redo,
-									   checkPoint->ThisTimeLineID, &required);
+	bool		matched = false;
+	bool		already_published = false;
+
+	if (online)
+		matched = XLogInvalidPageSnapshotMatches(checkPoint->redo,
+										   checkPoint->ThisTimeLineID, &required);
+	else if (shutdown)
+	{
+		/* A shutdown checkpoint has no separate Start record. */
+		if (checkPoint->redo != record->ReadRecPtr)
+			elog(PANIC,
+				 "Umbra shutdown checkpoint redo location does not match its record");
+		already_published = RecoveryEntryMatches(checkPoint,
+											 record->ReadRecPtr, false, false);
+		if (!already_published)
+		{
+			XLogCaptureInvalidPages(record->ReadRecPtr,
+								checkPoint->ThisTimeLineID);
+			matched = XLogInvalidPageSnapshotMatches(checkPoint->redo,
+										   checkPoint->ThisTimeLineID, &required);
+		}
+	}
 
 	/*
-	 * Only the previously published entry may lack a Start. Shutdown
-	 * records have no separate Start and retain their own handling.
+	 * Online checkpoint ends require a matching Start. A shutdown checkpoint
+	 * has no separate Start and is handled as a recovery boundary at its End.
 	 */
 	if (online && !matched &&
 		!RecoveryEntryMatches(checkPoint, record->ReadRecPtr, false, false))
@@ -8267,7 +8289,7 @@ RecoveryRestartPoint(const CheckPoint *checkPoint, XLogReaderState *record)
 			 LSN_FORMAT_ARGS(checkPoint->redo));
 #endif
 
-	/* Only a matching Start can reconstruct unresolved references. */
+	/* Only a matching recovery boundary can reconstruct unresolved references. */
 	if (XLogHaveInvalidPages()
 #ifdef USE_UMBRA
 		&& !matched
@@ -8281,12 +8303,11 @@ RecoveryRestartPoint(const CheckPoint *checkPoint, XLogReaderState *record)
 	}
 
 #ifdef USE_UMBRA
-	if (online)
+	if (online && !matched)
+		return;
+	if (matched)
 	{
-		if (!matched)
-			return;
-
-		/* Close the Start pass before exposing the candidate to timed requests. */
+		/* Close any Start pass before exposing the candidate. */
 		WaitForRecoveryBufferWriteback();
 	}
 #endif
@@ -8312,9 +8333,11 @@ RecoveryRestartPoint(const CheckPoint *checkPoint, XLogReaderState *record)
 		 * completed request alone does not prove which entry was saved.
 		 */
 		if (IsUnderPostmaster)
-			RequestCheckpoint(CHECKPOINT_WAIT | CHECKPOINT_FAST);
+			RequestCheckpoint(CHECKPOINT_WAIT | CHECKPOINT_FAST |
+							  (shutdown ? CHECKPOINT_FLUSH_UNLOGGED : 0));
 		else
-			(void) CreateRestartPoint(CHECKPOINT_FAST);
+			(void) CreateRestartPoint(CHECKPOINT_FAST |
+									  (shutdown ? CHECKPOINT_FLUSH_UNLOGGED : 0));
 
 		if (!RecoveryEntryMatches(checkPoint, record->ReadRecPtr, true, required) ||
 			GetRedoRecPtr() != checkPoint->redo)
@@ -8427,6 +8450,10 @@ CreateRestartPointInternal(int flags)
 	XLogCtl->RedoRecPtr = lastCheckPoint.redo;
 	SpinLockRelease(&XLogCtl->info_lck);
 	WALInsertLockRelease();
+#else
+	/* Shutdown checkpoint REDO has no separate Start buffer pass. */
+	if (flags & CHECKPOINT_FLUSH_UNLOGGED)
+		CheckPointBuffersShiftEpochBegin();
 #endif
 
 	/*
@@ -8446,7 +8473,8 @@ CreateRestartPointInternal(int flags)
 	update_checkpoint_display(flags, true, false);
 
 #ifdef USE_UMBRA
-	CheckPointGuts(lastCheckPoint.redo, flags, false);
+	CheckPointGuts(lastCheckPoint.redo, flags,
+				   (flags & CHECKPOINT_FLUSH_UNLOGGED) != 0);
 #else
 	CheckPointGuts(lastCheckPoint.redo, flags, true);
 #endif
