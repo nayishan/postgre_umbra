@@ -4225,11 +4225,7 @@ BufferPublishUmbraSlotShift(Buffer buffer, XLogRecPtr shift_end_lsn,
 		UnlockBufHdr(buf);
 		elog(PANIC, "cannot shift Umbra slot with a pending source write");
 	}
-	/*
-	 * Replay can cross several primary checkpoints before a local
-	 * restartpoint.  A zero shift epoch means both versions must be
-	 * written on a full flush, even by the checkpointer.
-	 */
+	/* Outside a local Start capture epoch, REDO creates no checkpoint debt. */
 	if (capture_epoch && CheckpointBufferActiveEpoch() == epoch)
 	{
 		/* A buffer can shift at most once in one checkpoint epoch. */
@@ -4268,25 +4264,59 @@ BufferPublishUmbraSlotShift(Buffer buffer, XLogRecPtr shift_end_lsn,
 	else if (InRecovery)
 	{
 		/*
-		 * Outside a registered Start pass, retain the durable recovery entry's
-		 * source protection.  Matched Start passes use the ordinary checkpoint
-		 * epoch path above.
+		 * Outside a registered Start pass, changes after the durable recovery
+		 * entry are reconstructed from WAL.  They are not obligations of a new
+		 * local checkpoint.  The next matched Start captures dirty pages and
+		 * records any source debt created by its Remaps.
 		 */
 		BufferDescSetCheckpointShiftEpoch(buf, 0);
-		writeback->source_slot = source_slot;
-		writeback->source_pending =
-			UmbraSourceNeedsWriteback(writeback, page_lsn);
-		if (writeback->source_pending)
-		{
-			set_bits |= BM_CHECKPOINT_NEEDED;
-			pg_atomic_fetch_add_u64(
-				&UmbraBufferWritebackCounters->source_pending_created, 1);
-		}
 	}
 	BufferDescSetUmbraActiveSlot(buf, target_slot, true);
 	writeback->active_materialized = false;
 	writeback->writeback_lsn = InvalidXLogRecPtr;
 	UnlockBufHdrExt(buf, buf_state, set_bits, clear_bits, 0);
+}
+
+/*
+ * An FPI can materialize the new active slot without passing through
+ * BufferPublishUmbraSlotShift().  If it belongs to the active local recovery
+ * pass, mark that version as born after the pass boundary so BufferSyncPrepare
+ * does not select it for this checkpoint.  The image itself is replayable from
+ * WAL, so it creates no source writeback obligation.
+ */
+void
+BufferCaptureUmbraRedoImage(Buffer buffer, XLogRecPtr image_end_lsn)
+{
+	BufferDesc *buf;
+	UmbraBufferWritebackState *writeback;
+	uint64		buf_state;
+	uint64		epoch;
+
+	if (!BufferIsValid(buffer) || BufferIsLocal(buffer) ||
+		!XLogRecPtrIsValid(image_end_lsn))
+		return;
+	Assert(InRecovery);
+	Assert(BufferIsPinned(buffer));
+	Assert(BufferIsLockedByMe(buffer));
+
+	epoch = CheckpointBufferActiveEpoch();
+	if (epoch == 0 || image_end_lsn <= GetRedoRecPtr())
+		return;
+
+	buf = GetBufferDescriptor(buffer - 1);
+	buf_state = LockBufHdr(buf);
+	writeback = &UmbraBufferWritebackStates[buf->buf_id];
+	Assert(buf_state & BM_VALID);
+	/* A full image supersedes any old content, but cannot erase source debt. */
+	if (!writeback->source_pending &&
+		CheckpointBufferActiveEpoch() == epoch)
+	{
+		BufferDescSetCheckpointShiftEpoch(buf, epoch);
+		writeback->legacy_unmarked = false;
+		UnlockBufHdrExt(buf, buf_state, 0, BM_CHECKPOINT_NEEDED, 0);
+		return;
+	}
+	UnlockBufHdr(buf);
 }
 
 static void
@@ -5032,8 +5062,7 @@ FlushBuffer(BufferDesc *buf, SMgrRelation reln, IOObject io_object,
 		writeback->legacy_unmarked = false;
 		if (writeback->source_pending)
 		{
-			if (BufferDescGetCheckpointShiftEpoch(buf) == 0)
-				checkpoint_flush = false;
+			Assert(BufferDescGetCheckpointShiftEpoch(buf) != 0);
 			checkpoint_source_slot = writeback->source_slot;
 			Assert(UmbraNextActiveSlot(checkpoint_source_slot) == active_slot);
 		}
@@ -8482,11 +8511,7 @@ BufferGetUmbraActiveSlot(Buffer buffer, uint8 *active_slot,
 	return true;
 }
 
-/*
- * Replay holds the content lock.  Before another shift (including an FPI)
- * can reuse the source field, finish any earlier deferred write using the
- * still-current page and active slot.  Never hold the header lock over I/O.
- */
+/* Replay holds the content lock; never overwrite an outstanding source debt. */
 void
 BufferPrepareUmbraRedoSlot(Buffer buffer, uint8 active_slot,
 							  bool selector_page_present)
@@ -8505,17 +8530,9 @@ BufferPrepareUmbraRedoSlot(Buffer buffer, uint8 active_slot,
 	buf_state = LockBufHdr(buf);
 	if (UmbraBufferWritebackStates[buf->buf_id].source_pending)
 	{
-		/*
-		 * A recovery-entry Start doesn't run a local buffer pass.  Its
-		 * outstanding source debt can therefore reach the first Remap of a
-		 * later Start.  Startup may reach that Remap before the new pass has
-		 * selected this buffer.  Complete the old physical-version debt before
-		 * reusing the single SourcePending record for the new Remap.
-		 */
 		UnlockBufHdr(buf);
-		FlushOneBuffer(buffer);
-		buf_state = LockBufHdr(buf);
-		Assert(!UmbraBufferWritebackStates[buf->buf_id].source_pending);
+		elog(PANIC,
+			 "Umbra REDO changed slots before the source write completed");
 	}
 	Assert(buf_state & BM_VALID);
 	if (BufferDescGetUmbraActiveSlot(buf) != active_slot)

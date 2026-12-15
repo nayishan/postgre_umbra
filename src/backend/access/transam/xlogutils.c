@@ -659,6 +659,10 @@ XLogReadBufferForRedoExtended(XLogReaderState *record,
 		{
 			PageSetLSN(page, lsn);
 		}
+#ifdef USE_UMBRA
+		if (blkref->has_slot_shift)
+			BufferCaptureUmbraRedoImage(*buf, record->EndRecPtr);
+#endif
 
 		MarkBufferDirty(*buf);
 

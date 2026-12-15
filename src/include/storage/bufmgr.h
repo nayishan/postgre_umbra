@@ -301,6 +301,8 @@ extern void BufferPublishUmbraSlotShift(Buffer buffer, XLogRecPtr shift_end_lsn,
 										uint8 source_slot,
 										uint8 target_slot,
 										bool capture_checkpoint_shift);
+extern void BufferCaptureUmbraRedoImage(Buffer buffer,
+										XLogRecPtr image_end_lsn);
 #endif
 extern void CheckPointBuffers(int flags);
 extern BlockNumber BufferGetBlockNumber(Buffer buffer);

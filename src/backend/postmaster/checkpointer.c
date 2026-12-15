@@ -135,7 +135,6 @@ typedef struct
 #ifdef USE_UMBRA
 	/* Single producer (startup), serialized with restartpoints by this process. */
 	XLogRecPtr	recovery_redo;	/* invalid when idle, protected by ckpt_lck */
-	bool		recovery_started;
 	ConditionVariable recovery_cv;
 #endif
 
@@ -198,8 +197,7 @@ static void CheckArchiveTimeout(void);
 static bool IsCheckpointOnSchedule(double progress);
 #ifdef USE_UMBRA
 static void RecoveryBufferWriteback(void);
-static void RecoveryBufferWritebackPass(XLogRecPtr redo,
-										bool notify_startup);
+static void RecoveryBufferWritebackPass(XLogRecPtr redo);
 #endif
 static bool FastCheckpointRequested(void);
 static bool CompactCheckpointerRequestQueue(void);
@@ -1038,13 +1036,9 @@ CheckpointerShmemInit(void *arg)
 }
 
 #ifdef USE_UMBRA
-/*
- * The selection acknowledgement cannot share ckpt_started: an unrelated
- * timed restartpoint could satisfy that wait.  Only startup submits work,
- * and it drains the preceding request before reusing the slot.
- */
+/* End waits here until the Startup-submitted data-page pass has completed. */
 static void
-WaitForRecoveryBuffers(bool start_only)
+WaitForRecoveryBuffers(void)
 {
 	CheckpointerShmemStruct *cps = CheckpointerShmem;
 
@@ -1054,13 +1048,11 @@ WaitForRecoveryBuffers(bool start_only)
 		bool		ready;
 
 		SpinLockAcquire(&cps->ckpt_lck);
-		ready = !XLogRecPtrIsValid(cps->recovery_redo) ||
-			(start_only && cps->recovery_started);
+		ready = !XLogRecPtrIsValid(cps->recovery_redo);
 		SpinLockRelease(&cps->ckpt_lck);
 		if (ready)
 			break;
 		ConditionVariableTimedSleep(&cps->recovery_cv, 100,
-									start_only ? WAIT_EVENT_CHECKPOINT_START :
 									WAIT_EVENT_CHECKPOINT_DONE);
 		ProcessStartupProcInterrupts();
 	}
@@ -1071,7 +1063,7 @@ void
 WaitForRecoveryBufferWriteback(void)
 {
 	if (IsUnderPostmaster)
-		WaitForRecoveryBuffers(false);
+		WaitForRecoveryBuffers();
 }
 
 void
@@ -1083,22 +1075,23 @@ RequestRecoveryBufferWriteback(XLogRecPtr redo)
 	/* Without a checkpointer, perform the Start buffer pass synchronously. */
 	if (!IsUnderPostmaster)
 	{
-		RecoveryBufferWritebackPass(redo, false);
+		CheckPointBuffersShiftEpochBegin();
+		RecoveryBufferWritebackPass(redo);
 		return;
 	}
 
-	WaitForRecoveryBuffers(false);
 	SpinLockAcquire(&cps->ckpt_lck);
+	/* The preceding End drained its pass before Startup reached this Start. */
+	Assert(!XLogRecPtrIsValid(cps->recovery_redo));
+	/* Publish the active epoch before making the request visible to Checkpointer. */
+	CheckPointBuffersShiftEpochBegin();
 	cps->recovery_redo = redo;
-	cps->recovery_started = false;
 	SpinLockRelease(&cps->ckpt_lck);
 
 	/* A not-yet-started checkpointer will see the request on entry. */
 	checkpointer = ProcGlobal->checkpointerProc;
 	if (checkpointer != INVALID_PROC_NUMBER)
 		SetLatch(&GetPGProcByNumber(checkpointer)->procLatch);
-	/* Wait only until the capture epoch is active, not for buffer selection. */
-	WaitForRecoveryBuffers(true);
 }
 
 /*
@@ -1106,20 +1099,10 @@ RequestRecoveryBufferWriteback(XLogRecPtr redo)
  * consume checkpoint requests or authorize release of a physical version.
  */
 static void
-RecoveryBufferWritebackPass(XLogRecPtr redo, bool notify_startup)
+RecoveryBufferWritebackPass(XLogRecPtr redo)
 {
-	CheckpointerShmemStruct *cps = CheckpointerShmem;
-
 	PG_TRY();
 	{
-		CheckPointBuffersShiftEpochBegin();
-		if (notify_startup)
-		{
-			SpinLockAcquire(&cps->ckpt_lck);
-			cps->recovery_started = true;
-			SpinLockRelease(&cps->ckpt_lck);
-			ConditionVariableBroadcast(&cps->recovery_cv);
-		}
 		INJECTION_POINT("umbra-recovery-after-capture-begin", NULL);
 		CheckPointBuffersPrepare(CHECKPOINT_FAST);
 		elog(DEBUG1, "Umbra recovery buffer selection at %X/%08X",
@@ -1157,7 +1140,7 @@ RecoveryBufferWriteback(void)
 	if (!XLogRecPtrIsValid(redo))
 		return;
 
-	RecoveryBufferWritebackPass(redo, true);
+	RecoveryBufferWritebackPass(redo);
 
 	SpinLockAcquire(&cps->ckpt_lck);
 	cps->recovery_redo = InvalidXLogRecPtr;
