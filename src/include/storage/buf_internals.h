@@ -397,7 +397,18 @@ typedef struct UmbraBufferWritebackState
 	bool		active_materialized;
 	bool		source_pending;
 	uint8		source_slot;	/* fixed at shift, valid while source_pending */
+	bool		legacy_unmarked;	/* shift not yet selected or flushed (stats only) */
 } UmbraBufferWritebackState;
+
+/* Legacy BM_CHECKPOINT_NEEDED prediction vs. source requirement at shift. */
+typedef enum UmbraSourceDecision
+{
+	UMBRA_SOURCE_TP,
+	UMBRA_SOURCE_FP,
+	UMBRA_SOURCE_FN,
+	UMBRA_SOURCE_TN,
+	UMBRA_SOURCE_DECISIONS
+} UmbraSourceDecision;
 
 /* Low-volume counters for checkpoint source-slot writeback diagnostics. */
 typedef struct UmbraBufferWritebackStats
@@ -406,6 +417,7 @@ typedef struct UmbraBufferWritebackStats
 	pg_atomic_uint64 checkpoint_source_writes;
 	pg_atomic_uint64 backend_source_active_pairs;
 	pg_atomic_uint64 client_source_active_pairs;
+	pg_atomic_uint64 decisions[UMBRA_SOURCE_DECISIONS];
 } UmbraBufferWritebackStats;
 #endif
 

@@ -721,8 +721,12 @@ typedef struct UmbraBufferWritebackStatsSnapshot
 	uint64		checkpoint_source_writes;
 	uint64		backend_source_active_pairs;
 	uint64		client_source_active_pairs;
+	uint64		decisions[UMBRA_SOURCE_DECISIONS];
 } UmbraBufferWritebackStatsSnapshot;
 static UmbraBufferWritebackStatsSnapshot CheckpointUmbraWritebackStatsStart;
+/* Only the checkpointer can change a prediction during buffer selection. */
+static uint64 SourceSelectedAfterShift;
+static uint64 CoveredSelectedAfterShift;
 static uint64 CheckpointBufferActiveEpoch(void);
 static void CheckpointBufferCaptureBegin(void);
 static void CheckpointBufferCaptureEnd(void);
@@ -3800,6 +3804,22 @@ BufferSyncPrepare(int flags)
 
 		select_buffer = (buf_state & mask) == mask;
 #ifdef USE_UMBRA
+		/*
+		 * The old scan selected all eligible dirty buffers.  If publication
+		 * preceded the scan, correct the provisional negative prediction
+		 * before applying the new filter.  The header lock serializes this
+		 * with publication and the first flush of this version.
+		 */
+		if (select_buffer && UmbraBufferWritebackStates[buf_id].legacy_unmarked &&
+			BufferDescGetCheckpointShiftEpoch(bufHdr) == CheckpointBufferActiveEpoch())
+		{
+			if (UmbraBufferWritebackStates[buf_id].source_pending)
+				SourceSelectedAfterShift++;
+			else
+				CoveredSelectedAfterShift++;
+			UmbraBufferWritebackStates[buf_id].legacy_unmarked = false;
+		}
+
 		/* A full flush must write the active slot even without a source debt. */
 		if (select_buffer &&
 			!(flags & (CHECKPOINT_IS_SHUTDOWN | CHECKPOINT_END_OF_RECOVERY |
@@ -4097,6 +4117,11 @@ CheckPointBuffersShiftEpochBegin(void)
 		pg_atomic_read_u64(
 			&UmbraBufferWritebackCounters->client_source_active_pairs);
 
+	for (int i = 0; i < UMBRA_SOURCE_DECISIONS; i++)
+		CheckpointUmbraWritebackStatsStart.decisions[i] =
+			pg_atomic_read_u64(&UmbraBufferWritebackCounters->decisions[i]);
+	SourceSelectedAfterShift = CoveredSelectedAfterShift = 0;
+
 	CheckpointBufferCaptureBegin();
 }
 
@@ -4214,6 +4239,23 @@ BufferPublishUmbraSlotShift(Buffer buffer, XLogRecPtr shift_end_lsn,
 		writeback->source_slot = source_slot;
 		writeback->source_pending =
 			UmbraSourceNeedsWriteback(writeback, page_lsn);
+		/*
+		 * Sample the old flag before changing it.  Count one decision per
+		 * primary shift, even if this buffer is never scanned or flushed.
+		 * A later scan can promote an unmarked shift until its first flush.
+		 * These predictions must never drive I/O or checkpoint selection.
+		 */
+		if (!InRecovery)
+		{
+			UmbraSourceDecision decision;
+
+			writeback->legacy_unmarked = (buf_state & BM_CHECKPOINT_NEEDED) == 0;
+			if (writeback->legacy_unmarked)
+				decision = writeback->source_pending ? UMBRA_SOURCE_FN : UMBRA_SOURCE_TN;
+			else
+				decision = writeback->source_pending ? UMBRA_SOURCE_TP : UMBRA_SOURCE_FP;
+			pg_atomic_fetch_add_u64(&UmbraBufferWritebackCounters->decisions[decision], 1);
+		}
 		if (writeback->source_pending)
 		{
 			set_bits |= BM_CHECKPOINT_NEEDED;
@@ -4250,6 +4292,7 @@ BufferPublishUmbraSlotShift(Buffer buffer, XLogRecPtr shift_end_lsn,
 static void
 ClearCheckpointBufferShiftEpoch(BufferDesc *buf)
 {
+	UmbraBufferWritebackStates[buf->buf_id].legacy_unmarked = false;
 	BufferDescSetCheckpointShiftEpoch(buf, 0);
 }
 #endif
@@ -4985,6 +5028,8 @@ FlushBuffer(BufferDesc *buf, SMgrRelation reln, IOObject io_object,
 
 		(void) LockBufHdr(buf);
 		active_slot = BufferDescGetUmbraActiveSlot(buf);
+		/* The old flush would inspect BM_CHECKPOINT_NEEDED here. */
+		writeback->legacy_unmarked = false;
 		if (writeback->source_pending)
 		{
 			if (BufferDescGetCheckpointShiftEpoch(buf) == 0)
@@ -8490,6 +8535,7 @@ InvalidateUmbraBufferActiveSlot(BufferDesc *buf)
 	UmbraBufferWritebackStates[buf->buf_id].writeback_lsn = InvalidXLogRecPtr;
 	UmbraBufferWritebackStates[buf->buf_id].active_materialized = false;
 	UmbraBufferWritebackStates[buf->buf_id].source_pending = false;
+	UmbraBufferWritebackStates[buf->buf_id].legacy_unmarked = false;
 }
 
 /* A source-slot write satisfies this checkpoint, not the current selector. */
@@ -9036,6 +9082,7 @@ LogCheckpointUmbraWritebackStats(void)
 	uint64		client_source_active_pairs =
 		pg_atomic_read_u64(&stats->client_source_active_pairs) -
 		CheckpointUmbraWritebackStatsStart.client_source_active_pairs;
+	uint64		decisions[UMBRA_SOURCE_DECISIONS];
 
 	elog(LOG, "checkpoint Umbra source writeback: "
 		 "pending_created=%llu checkpoint_source=%llu "
@@ -9044,6 +9091,28 @@ LogCheckpointUmbraWritebackStats(void)
 		 (unsigned long long) checkpoint_source_writes,
 		 (unsigned long long) backend_source_active_pairs,
 		 (unsigned long long) client_source_active_pairs);
+
+	if (InRecovery)
+		return;
+
+	for (int i = 0; i < UMBRA_SOURCE_DECISIONS; i++)
+		decisions[i] = pg_atomic_read_u64(&stats->decisions[i]) -
+			CheckpointUmbraWritebackStatsStart.decisions[i];
+
+	/* Reclassify FN -> TP and TN -> FP without shared counter decrements. */
+	Assert(decisions[UMBRA_SOURCE_FN] >= SourceSelectedAfterShift);
+	Assert(decisions[UMBRA_SOURCE_TN] >= CoveredSelectedAfterShift);
+	decisions[UMBRA_SOURCE_FN] -= SourceSelectedAfterShift;
+	decisions[UMBRA_SOURCE_TP] += SourceSelectedAfterShift;
+	decisions[UMBRA_SOURCE_TN] -= CoveredSelectedAfterShift;
+	decisions[UMBRA_SOURCE_FP] += CoveredSelectedAfterShift;
+
+	elog(LOG, "checkpoint Umbra source decisions: "
+		 "true_positive=%llu false_positive=%llu false_negative=%llu true_negative=%llu",
+		 (unsigned long long) decisions[UMBRA_SOURCE_TP],
+		 (unsigned long long) decisions[UMBRA_SOURCE_FP],
+		 (unsigned long long) decisions[UMBRA_SOURCE_FN],
+		 (unsigned long long) decisions[UMBRA_SOURCE_TN]);
 }
 #endif
 

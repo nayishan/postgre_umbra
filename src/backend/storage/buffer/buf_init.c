@@ -145,6 +145,8 @@ BufferManagerShmemInit(void *arg)
 	pg_atomic_init_u64(&UmbraBufferWritebackCounters->checkpoint_source_writes, 0);
 	pg_atomic_init_u64(&UmbraBufferWritebackCounters->backend_source_active_pairs, 0);
 	pg_atomic_init_u64(&UmbraBufferWritebackCounters->client_source_active_pairs, 0);
+	for (int i = 0; i < UMBRA_SOURCE_DECISIONS; i++)
+		pg_atomic_init_u64(&UmbraBufferWritebackCounters->decisions[i], 0);
 #endif
 
 	/*
@@ -166,6 +168,7 @@ BufferManagerShmemInit(void *arg)
 		UmbraBufferWritebackStates[i].writeback_lsn = InvalidXLogRecPtr;
 		UmbraBufferWritebackStates[i].active_materialized = false;
 		UmbraBufferWritebackStates[i].source_pending = false;
+		UmbraBufferWritebackStates[i].legacy_unmarked = false;
 #endif
 		pgaio_wref_clear(&buf->io_wref);
 
